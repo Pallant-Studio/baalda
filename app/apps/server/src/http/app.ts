@@ -36,6 +36,7 @@ import { createFontRoutes } from "./fonts.js";
 import { createSkillRoutes } from "./routes/skills.js";
 import { SKILL_ACCESS_FEATURE, SKILLS_FEATURE } from "../skills/feature.js";
 import { passwordResetRoutes } from "./routes/password-reset.js";
+import { refusePasswordRoutes } from "./password-off.js";
 import { openLinkRoutes, publicBaseUrl } from "./routes/open-link.js";
 import { esc } from "./pages.js";
 import { createPublicPageRoutes, publicLinkApiRoutes } from "./routes/public-links.js";
@@ -490,6 +491,10 @@ export function createApp(deps: AppDeps): Hono {
   // Public note pages: /p/<token> renders a note read-only for anyone with the
   // link. Here the URL DOES carry access — the token is the capability.
   app.route("/", createPublicPageRoutes({ docWriter: deps.docWriter }));
+
+  // DISABLE_PASSWORD_AUTH: every route that takes, sets or resets a password is
+  // refused before it reaches Better Auth or our own handlers further down.
+  refusePasswordRoutes(app);
 
   // Better Auth owns everything under /api/auth (web-standard Request handler).
   // Email sign-in passes the per-account failure throttle first (#237).

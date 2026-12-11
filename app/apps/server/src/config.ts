@@ -176,6 +176,10 @@ export const config = {
    *  people join with Google or Microsoft. Existing passwords keep working
    *  (sign-in, reset, the Baalda password that unlocks vaults). */
   disablePasswordSignup: /^(1|true|yes|on)$/i.test(optional("DISABLE_PASSWORD_SIGNUP") ?? ""),
+  /** `DISABLE_PASSWORD_AUTH=true` ⇒ no passwords at all: password sign-in,
+   *  sign-up, reset, change and `POST /api/me/password` answer 403 (http/app.ts).
+   *  People sign in with Google or Microsoft only. */
+  disablePasswordAuth: /^(1|true|yes|on)$/i.test(optional("DISABLE_PASSWORD_AUTH") ?? ""),
   /**
    * URL scheme of the desktop app this server's pages bounce into (`/open/*`,
    * `/invite/:id`, `/email-verified`, `/reset-password`). The released app

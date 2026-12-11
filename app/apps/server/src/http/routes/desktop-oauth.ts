@@ -39,8 +39,8 @@ export const desktopOauthRoutes = new Hono();
 desktopOauthRoutes.get("/auth-methods", (c) => {
   const email = emailEnabled();
   return c.json({
-    emailPassword: true,
-    passwordSignUp: !config.disablePasswordSignup,
+    emailPassword: !config.disablePasswordAuth,
+    passwordSignUp: !config.disablePasswordSignup && !config.disablePasswordAuth,
     google: googleEnabled,
     microsoft: microsoftEnabled,
     passwordReset: email,
