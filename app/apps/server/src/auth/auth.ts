@@ -629,6 +629,10 @@ export const auth = betterAuth({
         // mcp plugin overrides it with the top-level `loginPage` above.
         loginPage: `${config.betterAuthUrl}/oauth/login`,
         consentPage: `${config.betterAuthUrl}/oauth/consent`,
+        // No authorization code without PKCE (S256; `plain` is already off):
+        // authorize refuses a request with no code_challenge, and the token
+        // endpoint one with no code_verifier.
+        requirePKCE: true,
       },
     }),
   ],
