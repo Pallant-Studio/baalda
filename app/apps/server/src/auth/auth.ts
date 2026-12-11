@@ -69,11 +69,11 @@ export const authPool = new pg.Pool({
 type SocialConfig = Pick<
   typeof config,
   "googleClientId" | "googleClientSecret" | "microsoftClientId" | "microsoftClientSecret" | "microsoftTenantId"
->;
+> & { googleAllowedDomain?: string };
 
 export function buildSocialProviders(cfg: SocialConfig) {
   const providers: {
-    google?: { clientId: string; clientSecret: string };
+    google?: { clientId: string; clientSecret: string; hd?: string };
     microsoft?: {
       clientId: string;
       clientSecret: string;
@@ -86,6 +86,9 @@ export function buildSocialProviders(cfg: SocialConfig) {
   } = {};
   if (cfg.googleClientId && cfg.googleClientSecret) {
     providers.google = { clientId: cfg.googleClientId, clientSecret: cfg.googleClientSecret };
+    // GOOGLE_ALLOWED_DOMAIN: Better Auth refuses an ID token whose `hd` claim
+    // is not this Workspace domain, whatever the OAuth client itself allows.
+    if (cfg.googleAllowedDomain) providers.google.hd = cfg.googleAllowedDomain;
   }
   if (cfg.microsoftClientId && cfg.microsoftClientSecret) {
     const tenantId = cfg.microsoftTenantId;

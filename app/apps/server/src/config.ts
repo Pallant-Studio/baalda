@@ -158,6 +158,10 @@ export const config = {
    *  on email+password alone. Set only via env (never committed). */
   googleClientId: optional("GOOGLE_CLIENT_ID"),
   googleClientSecret: optional("GOOGLE_CLIENT_SECRET"),
+  /** `GOOGLE_ALLOWED_DOMAIN=example.com` ⇒ only Google Workspace accounts of
+   *  that domain may sign in with Google (Better Auth's `hd` check on the
+   *  verified ID token). Unset ⇒ any Google account, as before. */
+  googleAllowedDomain: optional("GOOGLE_ALLOWED_DOMAIN")?.trim().toLowerCase(),
   // ---- Microsoft sign-in (#404) ----
   /** Microsoft (Entra ID) app registration. Both unset ⇒ Microsoft sign-in is
    *  off and the desktop hides the button, like Google. */
