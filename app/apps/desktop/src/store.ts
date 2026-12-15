@@ -69,6 +69,7 @@ import {
 import { readPersonalPins, readPersonalHome, writePersonalPins, writePersonalHome, renamePinnedFolders, togglePinned, effectiveHomeNote, shouldFollowSharedHome, type PinnedItem } from "./lib/pins";
 import { applyEffectiveTheme, type ThemeMode } from "./lib/theme";
 import { syncManager } from "./lib/sync/docSession";
+import { enableRetryDelayMs } from "./lib/sync/enableRetry";
 import { pauseSkillsSync } from "./lib/skills/syncHost";
 import { vaultScopes } from "./lib/sync/vaultScope";
 import { reconcileReport } from "./lib/sync/reconcileReport";
@@ -541,6 +542,9 @@ interface AppStore {
    * the team"; user-principal rows are "this person is blocked".
    */
   denies: Share[];
+  /** The vault whose lock overlay `locks`/`denies`/`lifts` hold, once the
+   *  server answered (null before: empty arrays then mean "not known"). */
+  locksVaultId: string | null;
   /**
    * `edit` rows that LIFT the whole-vault Read-only posture for this user — an
    * item shared with the team, or a personal grant — in the synced vault.
@@ -837,6 +841,13 @@ interface AppStore {
    * re-checked the session with the server.
    */
   handleSessionExpired: () => void;
+  /**
+   * The account was just deleted (#453), and with it these vaults (the ones
+   * only this person used). If one of them is open, it stays open as a local
+   * vault: sync stops and its folder's stamp is cleared, so the session
+   * landing that follows keeps it. Its notes are never touched.
+   */
+  keepOpenVaultAfterAccountDeleted: (deletedOrgIds: readonly string[]) => Promise<void>;
   /**
    * Run the post-sign-in landing on demand, for a flow that deliberately
    * suppressed it and then fell through (abandoning "join a team" after the
@@ -1347,6 +1358,13 @@ const vaultsConfirmedGone = new Set<string>();
  * another vault" apart from a genuine connection failure.
  */
 let lastSyncRefusal: { kind: "stamp-mismatch"; stampedOrgId: string } | { kind: "vault-key" } | null = null;
+/** The waiting retry of a first sync that failed for a passing reason (enableRetry.ts). */
+let syncEnableRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let syncEnableRetryAttempt = 0;
+function cancelSyncEnableRetry(): void {
+  if (syncEnableRetryTimer) clearTimeout(syncEnableRetryTimer);
+  syncEnableRetryTimer = null;
+}
 
 async function clearVaultStamp(vault: ipc.VaultInfo, orgId: string): Promise<boolean> {
   const tombstone = JSON.stringify({
@@ -1467,13 +1485,38 @@ export function requestJoinWithCode(on: boolean): void {
 // sign-in/sign-up flow finishes the job once the account is loaded (the open
 // local folder stays put through the landing, so it is the one that syncs).
 let turnOnSyncAfterAuth = false;
-export function requestTurnOnSyncAfterAuth(on: boolean): void {
+// The folder it was pressed for: sync turns on only if that folder is still the
+// open one once the account is loaded, never for another the landing opened.
+let turnOnSyncAfterAuthPath: string | null = null;
+export function requestTurnOnSyncAfterAuth(on: boolean, path?: string | null): void {
   turnOnSyncAfterAuth = on;
+  turnOnSyncAfterAuthPath = on ? (path ?? null) : null;
 }
-async function consumeTurnOnSyncAfterAuth(get: () => AppStore): Promise<void> {
-  if (!turnOnSyncAfterAuth) return;
-  turnOnSyncAfterAuth = false;
-  if (get().vault && !get().syncEnabled) await get().turnOnSyncNow();
+/** Whether a "Turn on sync" pressed while signed out runs now that they're in. */
+export function turnOnAfterAuthDecision(input: {
+  requested: boolean;
+  requestedPath: string | null;
+  joined: boolean;
+  openPath: string | null;
+  syncEnabled: boolean;
+}): boolean {
+  if (!input.requested) return false;
+  // Signed in by accepting an invitation: they went into that vault instead.
+  if (input.joined) return false;
+  if (!input.openPath || input.syncEnabled) return false;
+  return input.requestedPath !== null && input.openPath === input.requestedPath;
+}
+async function consumeTurnOnSyncAfterAuth(get: () => AppStore, joined = false): Promise<void> {
+  const go = turnOnAfterAuthDecision({
+    requested: turnOnSyncAfterAuth,
+    requestedPath: turnOnSyncAfterAuthPath,
+    joined,
+    openPath: get().vault?.path ?? null,
+    syncEnabled: get().syncEnabled,
+  });
+  // Used up either way: never left over for a later sign-in.
+  requestTurnOnSyncAfterAuth(false);
+  if (go) await get().turnOnSyncNow();
 }
 
 // The vault the user was last actually working in (folder + org resolved
@@ -1899,6 +1942,8 @@ async function recoverFromFailedServerSwitch(
 }
 
 function leaveVaultSync(): void {
+  // Sync turned off on purpose: a first-sync retry still waiting must not turn it back on.
+  cancelSyncEnableRetry();
   syncManager.disable();
 }
 
@@ -2036,6 +2081,49 @@ async function waitForDocPath(
   }
 }
 
+/**
+ * What the app looks like signed out: no account, no synced vaults listed, and
+ * (when `closeVault`) the open vault closed so the app returns to the vault
+ * picker, which then lists only local vaults. Notes stay on disk.
+ */
+function signedOutLanding(closeVault: boolean) {
+  return {
+    session: null,
+    authStatus: "signed-out" as const,
+    authPrompt: null,
+    invitePrompt: null,
+    // Ditto an unanswered connect offer: it belongs to the flow that raised
+    // it, not to whoever signs in next.
+    pendingServerLink: null,
+    landingVault: false,
+    organizations: [],
+    members: [],
+    pendingInvitations: [],
+    userInvitations: [],
+    ...vaultScopedSyncReset(),
+    pendingVaultFolder: null,
+    billingConfig: null,
+    orgBilling: null,
+    myBilling: null,
+    ...(closeVault
+      ? {
+          // Close the open vault so the app returns to the VaultPicker "home"
+          // screen (choose / reopen a vault) instead of leaving the old vault's
+          // files on screen after sign-out.
+          vault: null,
+          tree: null,
+          openNote: null,
+          backlinks: [],
+          noteRemoved: false,
+          noteRemovedSynced: false,
+          itemColors: readItemColors(undefined),
+          itemOrder: readItemOrder(undefined),
+          folderSorts: {},
+        }
+      : {}),
+  };
+}
+
 function vaultScopedSyncReset() {
   // A fresh object each call: handing out one shared `{}`/`[]` would let any
   // future in-place mutation of `docSyncState`/`locks` leak into every later reset.
@@ -2055,6 +2143,7 @@ function vaultScopedSyncReset() {
     locks: [] as Share[],
     denies: [] as Share[],
     lifts: [] as Share[],
+    locksVaultId: null as string | null,
     noteLastEdited: {} as Record<string, NoteLastEdited>,
     versionPanelDocId: null,
     noteVersions: null,
@@ -2214,6 +2303,18 @@ function scheduleAuthRetry(get: () => AppStore): void {
     get().retryAuth();
   }, delay);
 }
+
+/** How long registry-change signals after the first share one refresh. */
+export const REGISTRY_REFRESH_GAP_MS = 250;
+/**
+ * The two SERVER reads a registry change asks for (the vault's settings and its
+ * look) go out at once for a first change, then once the changes have been
+ * quiet this long, and at least every {@link REGISTRY_SERVER_MAX_WAIT_MS} while
+ * they keep coming. Neither changes when notes arrive; a teammate's burst
+ * spread over a few seconds asked for both on every sidebar refresh.
+ */
+export const REGISTRY_SERVER_QUIET_MS = 1_500;
+export const REGISTRY_SERVER_MAX_WAIT_MS = 5_000;
 
 export const useStore = create<AppStore>((set, get) => ({
   vault: null,
@@ -3359,9 +3460,10 @@ export const useStore = create<AppStore>((set, get) => ({
       set(status === "synced"
         ? { vaultSyncStatus: status, vaultReadySeen: true }
         : { vaultSyncStatus: status === "idle" ? "offline" : status });
-      // Home/pins can change while disconnected without any file changing.
-      const orgId = get().syncEnabled ? get().session?.activeOrganizationId : null;
-      if (status === "synced" && orgId) void get().loadVaultAppearance(orgId);
+      // Home/pins can change while disconnected without any file changing:
+      // the store subscription at the foot of this file refetches the vault's
+      // look on every change to "synced" (this `set` is what it reacts to). A
+      // second fetch from here made every connect ask twice.
     });
     // The server refused our session at token mint and a fresh session check
     // agreed it is gone (`sync/sessionGuard.ts`). Fires at most once per
@@ -3374,14 +3476,60 @@ export const useStore = create<AppStore>((set, get) => ({
     });
     // A teammate's folder/note change has been pulled into the registry — reflect
     // it in the sidebar tree + title index live.
-    syncManager.setRegistryListener(() => {
-      void get().refreshTree();
-      void get().refreshTitles();
-      // The root-freeze latch rides the same signal the server already sends
-      // when it changes, so a teammate flipping it reaches this app live.
+    // The root-freeze latch rides the same signal the server already sends
+    // when it changes, so a teammate flipping it reaches this app live; the
+    // look follows folder renames (pinned folders). See REGISTRY_SERVER_QUIET_MS.
+    let serverReadTimer: ReturnType<typeof setTimeout> | null = null;
+    let serverReadOwedSince = 0;
+    let serverReadAt = -Infinity;
+    const runServerReads = () => {
+      serverReadAt = Date.now();
+      serverReadOwedSince = 0;
       void get().refreshVaultSettings();
       const orgId = get().syncEnabled ? get().session?.activeOrganizationId : null;
       if (orgId) void get().loadVaultAppearance(orgId);
+    };
+    const serverReads = () => {
+      const now = Date.now();
+      if (!serverReadTimer && now - serverReadAt >= REGISTRY_SERVER_QUIET_MS) {
+        runServerReads();
+        return;
+      }
+      if (!serverReadOwedSince) serverReadOwedSince = now;
+      if (serverReadTimer) clearTimeout(serverReadTimer);
+      const wait = Math.min(REGISTRY_SERVER_QUIET_MS, Math.max(0, serverReadOwedSince + REGISTRY_SERVER_MAX_WAIT_MS - now));
+      serverReadTimer = setTimeout(() => {
+        serverReadTimer = null;
+        runServerReads();
+      }, wait);
+    };
+    const onRegistryChanged = () => {
+      void get().refreshTree();
+      void get().refreshTitles();
+      serverReads();
+    };
+    // The first signal runs at once; signals in the next REGISTRY_REFRESH_GAP_MS
+    // share ONE more run when it ends. A teammate's burst of small notes
+    // signals once per note as each file lands: 20 notes were 20 whole
+    // sidebar and title reads and 40 requests on every other computer.
+    let registryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let registryRefreshOwed = false;
+    syncManager.setRegistryListener(() => {
+      if (registryRefreshTimer) {
+        registryRefreshOwed = true;
+        return;
+      }
+      onRegistryChanged();
+      const arm = () => {
+        registryRefreshTimer = setTimeout(() => {
+          registryRefreshTimer = null;
+          if (!registryRefreshOwed) return;
+          registryRefreshOwed = false;
+          onRegistryChanged();
+          arm();
+        }, REGISTRY_REFRESH_GAP_MS);
+      };
+      arm();
     });
     // A teammate changed shares (lock/unlock, grant/revoke). Fresh lock
     // knowledge is what lets the editor open a just-locked note read-only from
@@ -3631,7 +3779,7 @@ export const useStore = create<AppStore>((set, get) => ({
         // A shared link queued while signed out supersedes Welcome — the
         // landing already switched into its vault via requestOpenVault.
         await consumeQueuedNoteLink(get);
-        if (!joined) await consumeTurnOnSyncAfterAuth(get);
+        await consumeTurnOnSyncAfterAuth(get, joined);
       }
     } catch (e) {
       set({ authError: errMsg(e) });
@@ -3660,7 +3808,7 @@ export const useStore = create<AppStore>((set, get) => ({
       await get().refreshOrgBilling();
       if (!joined) await get().openWelcomeIfPresent();
       await consumeQueuedNoteLink(get);
-      if (!joined) await consumeTurnOnSyncAfterAuth(get);
+      await consumeTurnOnSyncAfterAuth(get, joined);
     }
   },
 
@@ -3699,7 +3847,7 @@ export const useStore = create<AppStore>((set, get) => ({
         await get().refreshOrgBilling();
         if (!joined) await get().openWelcomeIfPresent();
         await consumeQueuedNoteLink(get);
-        if (!joined) await consumeTurnOnSyncAfterAuth(get);
+        await consumeTurnOnSyncAfterAuth(get, joined);
         // A brand-new account with nothing open lands on the welcome screen
         // (the landing never invents a vault). Push it straight to naming its
         // first one; a join-with-code sign-up is waiting for its code instead.
@@ -3750,37 +3898,7 @@ export const useStore = create<AppStore>((set, get) => ({
     // addressed to ONE email, so carrying it across a sign-out would offer it
     // to whoever signs in next — and get a recipient-mismatch error for it.
     clearPendingInvite();
-    set({
-      session: null,
-      authStatus: "signed-out",
-      authPrompt: null,
-      invitePrompt: null,
-      // Ditto an unanswered connect offer: it belongs to the flow that raised
-      // it, not to whoever signs in next.
-      pendingServerLink: null,
-      landingVault: false,
-      organizations: [],
-      members: [],
-      pendingInvitations: [],
-      userInvitations: [],
-      ...vaultScopedSyncReset(),
-      pendingVaultFolder: null,
-      billingConfig: null,
-      orgBilling: null,
-      myBilling: null,
-      // Close the open vault so the app returns to the VaultPicker "home" screen
-      // (choose / reopen a vault) instead of leaving the old vault's files
-      // on screen after sign-out.
-      vault: null,
-      tree: null,
-      openNote: null,
-      backlinks: [],
-      noteRemoved: false,
-      noteRemovedSynced: false,
-      itemColors: readItemColors(undefined),
-      itemOrder: readItemOrder(undefined),
-      folderSorts: {},
-    });
+    set(signedOutLanding(true));
     // Welcome is now the state a reload should restore (same rule as
     // closeLocalVault) — don't let the launch reopen undo the sign-out landing.
     void ipc.clearLastVault().catch(() => {
@@ -3788,27 +3906,61 @@ export const useStore = create<AppStore>((set, get) => ({
 });
   },
 
+  keepOpenVaultAfterAccountDeleted: async (deletedOrgIds) => {
+    const vault = get().vault;
+    const orgId = get().session?.activeOrganizationId ?? null;
+    if (!vault || !orgId || !deletedOrgIds.includes(orgId)) return;
+    try {
+      await bridgeManager.currentBridge()?.flushEgest();
+    } catch (err) {
+      console.error("flush before keeping the vault local failed", err);
+    }
+    leaveVaultSync();
+    await clearVaultStamp(vault, orgId);
+    forgetOrgVault(orgId);
+    forgetLastVault(orgId);
+    set({ ...vaultScopedSyncReset(), openFolderIsSynced: false });
+  },
+
   handleSessionExpired: () => {
     // Nothing to drop: already signed out, or a sign-out landed first.
     if (get().authStatus !== "signed-in" && !get().session) return;
     // This flow owns the session from here: a detached `initAuth` still
     // restoring the previous one must not land it back on top of ours.
-    ++authInitGen;
+    const gen = ++authInitGen;
     // Stop minting. Every provider (the open note's, the uploader's, the vault
     // channel's) would otherwise keep retrying a token the server will refuse
     // for as long as the app stays open — the loop guard the guard's own latch
     // cannot supply, because it only silences the REPORT.
     leaveVaultSync();
     console.warn("[auth] server refused the session — signing out locally");
-    // Exactly the fields `initAuth`'s signed-out branch sets, plus the sync flag
-    // `leaveVaultSync` just made false in fact. Emphatically NOT
-    // `vaultScopedSyncReset()` and not `signOut`'s list: those close the vault
-    // and clear `openFolderIsSynced`, which is the very input the banner needs
-    // to say "this synced vault is not syncing". The user keeps their notes on
-    // screen and signs back in from the banner.
     set({ session: null, authStatus: "signed-out", syncEnabled: false });
     // No note will ever get a provider now, so nothing may wait on one.
     resolveSyncGate();
+    // Then land where a sign-out lands (another computer signed this one out,
+    // or the session ended): the vault list keeps only local vaults, and an
+    // open synced vault closes (a local one stays open). Its notes stay on
+    // disk; an edit still in the editor is written out first.
+    const closeVault = get().openFolderIsSynced !== false;
+    void (async () => {
+      try {
+        await bridgeManager.currentBridge()?.flushEgest();
+      } catch (err) {
+        console.error("flush after the session ended failed", err);
+      }
+      // A sign-in that started meanwhile owns the state now.
+      if (authInitGen !== gen) return;
+      resetVaultKeySessions();
+      clearVaultKeyCache();
+      clearPendingNoteLink();
+      clearPendingInvite();
+      set(signedOutLanding(closeVault));
+      if (closeVault) {
+        void ipc.clearLastVault().catch(() => {
+          /* best-effort — worst case the next launch reopens the vault */
+        });
+      }
+    })();
   },
 
   landAfterAuth: async () => {
@@ -3883,6 +4035,7 @@ export const useStore = create<AppStore>((set, get) => ({
         // drops the invitation that asked for it.
         if (peekPendingInvite()) await consumeQueuedInvite(get, set);
       } else {
+        cancelSyncEnableRetry();
         syncManager.disable();
         set({ syncEnabled: false, billingConfig: null, orgBilling: null, myBilling: null });
         // Same invitation, no session on the new server: raise the sign-in card
@@ -4117,6 +4270,12 @@ export const useStore = create<AppStore>((set, get) => ({
       // Cache the vault list locally so the signed-out welcome screen can
       // still offer them (kept across sign-out; refreshed here while signed in).
       writeKnownVaults(organizations.map((o) => ({ id: o.id, name: o.name })));
+      // Remember them as this account's memberships, so the launch check can
+      // later ask about one that is gone (removed, or deleted by its owner,
+      // while this app was closed). The check itself runs at sign-in, before
+      // this list has loaded, so recording it only there recorded nothing.
+      const memberId = get().session?.user.id;
+      if (memberId) rememberMemberships(get().serverUrl, memberId, organizations.map((o) => o.id));
       // Three independent GETs. Run serially they were three round trips in the
       // launch chain; none of them depends on another's answer.
       const roster = (async () => {
@@ -5402,7 +5561,7 @@ export const useStore = create<AppStore>((set, get) => ({
     const generation = ++locksRefreshGen;
     const vaultId = syncManager.registry.vaultId;
     if (!vaultId || !get().syncEnabled) {
-      set({ locks: [], denies: [], lifts: [] });
+      set({ locks: [], denies: [], lifts: [], locksVaultId: null });
       return;
     }
     const epoch = get().vault?.epoch;
@@ -5426,6 +5585,7 @@ export const useStore = create<AppStore>((set, get) => ({
           .map((s) => (s.permission === "readonly" ? { ...s, permission: "locked" as const } : s)),
         denies: overlay.filter((s) => s.permission === "denied"),
         lifts: overlay.filter((s) => s.permission === "edit"),
+        locksVaultId: vaultId,
       });
     } catch (e) {
       console.warn("[locks] refresh failed", e);
@@ -5681,6 +5841,8 @@ export const useStore = create<AppStore>((set, get) => ({
 
   enableSyncForVault: async (opts = {}) => {
     lastSyncRefusal = null;
+    // Any enable supersedes a retry still waiting (enableRetry.ts).
+    cancelSyncEnableRetry();
     const { session, vault } = get();
     // Every refusal below is an ANSWER — sync is not coming for this folder — so
     // each one releases the open gate rather than leaving the first click to
@@ -5763,11 +5925,15 @@ export const useStore = create<AppStore>((set, get) => ({
       // `syncManager.enable` already dropped its own work if the scope went stale;
       // this guard keeps the STORE from claiming sync is on for the wrong vault.
       if (stale()) return;
+      // A newer enable for this same vault replaced this one while it waited
+      // on the server: that one owns the state, the gate and any retry.
+      if (!result.ok && result.superseded) return;
       set({ syncEnabled: result.ok });
       // Either outcome is an answer: nothing is left for a waiting open to
       // gain by waiting longer.
       resolveSyncGate();
       if (result.ok) {
+        syncEnableRetryAttempt = 0;
         perf.mark("sync-enabled");
         // Broadcast the user's current activity status on this session's presence.
         syncManager.setPresenceStatus(get().activityStatus);
@@ -5794,6 +5960,22 @@ export const useStore = create<AppStore>((set, get) => ({
       } else {
         set({ locks: [] });
         if (result.reason) console.warn("[sync] not enabled:", result.reason);
+        // A passing failure of the first reconcile ("server busy", a server
+        // restarting, a timeout): run the whole enable again by itself, as the
+        // vault-key pause does, instead of leaving sync off until a restart. A
+        // retry never seeds: welcome content is for the first, user-made enable.
+        if (result.retryable) {
+          const wait = enableRetryDelayMs(syncEnableRetryAttempt++);
+          console.warn(`[sync] will try again in ${Math.round(wait / 1000)} s`);
+          cancelSyncEnableRetry(); // two overlapping enables never leave two timers
+          syncEnableRetryTimer = setTimeout(() => {
+            syncEnableRetryTimer = null;
+            if (stale() || get().syncEnabled) return;
+            void get()
+              .enableSyncForVault({ background: opts.background })
+              .catch((e) => console.warn("[sync] enable retry failed", e));
+          }, wait);
+        }
         // W3: paused for the vault key. Nothing on disk was touched; run the
         // whole enable again once the key state is known and safe.
         if (result.reason === VAULT_KEY_PAUSE_REASON) {

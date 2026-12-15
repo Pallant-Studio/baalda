@@ -21,6 +21,7 @@
 // "(VK)" = the request must carry `X-Baalda-VK`, verified against the vault's
 // check (keyed, or pending). Never logged.
 import { bareHashHex } from "../../mcp/oauth-token-hash.js";
+import { keyVaultSoon, serverKeyingAllowed } from "../../crypto/server-keys.js";
 import { grantPairsSql } from "../../mcp/grant-pairs.js";
 import { Hono, type Context } from "hono";
 import { pool } from "../../db/pool.js";
@@ -41,6 +42,7 @@ import { verifyVk } from "../../crypto/vk-check.js";
 import { verifyAllowMac } from "../../crypto/token-wrap.js";
 import { orgRole, vaultOrg } from "../../permissions/lookup.js";
 import { getSession } from "../session.js";
+import { flushMcpTokenUsage } from "../../mcp/tokens.js";
 import { KEYING_REQUIRES_ADMIN, mayKeyVault } from "./vault-keys.js";
 
 const MAX_ENTRIES = 2000;
@@ -146,6 +148,7 @@ async function reviewCandidates(orgId: string, vaultId: string): Promise<ReviewC
   const excludedSql = (kind: string, idCol: string, vaultParam = "$2") =>
     `EXISTS (SELECT 1 FROM vault_conversion_exclusions x
               WHERE x.vault_id = ${vaultParam} AND x.kind = '${kind}' AND x.item_id = ${idCol})`;
+  await flushMcpTokenUsage(pool);
   const { rows: tokens } = await pool.query<Row>(
     `SELECT t.id, t.token_hash AS hash, t.name AS label, ${creator} AS created_by,
             t.created_at, t.last_used_at,
@@ -274,6 +277,11 @@ export function createMcpKeyRoutes(): Hono {
     const generation = body?.generation;
     if (!vkCheck || typeof generation !== "number" || !Number.isInteger(generation) || generation < 1 || generation > 0xffff) {
       return c.json({ error: "vkCheck and generation are required", code: "invalid_argument" }, 400);
+    }
+    if (serverKeyingAllowed()) {
+      // The server keys vaults itself now (see keys/init).
+      keyVaultSoon(m.vaultId);
+      return c.json({ error: "The server keys this vault itself", code: "server_keys" }, 409);
     }
     // Prove the caller holds the key this check is for.
     const vk = presented(c);

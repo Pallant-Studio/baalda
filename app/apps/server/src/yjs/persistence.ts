@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as Y from "yjs";
 import type pg from "pg";
 import { pool as defaultPool } from "../db/pool.js";
 import { config } from "../config.js";
 import { vaultKeyCache } from "../crypto/key-cache.js";
 import { KeyRequiredError, loadVkCheck } from "../crypto/transport.js";
+import { serverVaultKey } from "../crypto/server-keys.js";
 import { verifyVk } from "../crypto/vk-check.js";
 import { inc } from "../metrics/sync-metrics.js";
 import {
@@ -338,6 +340,44 @@ async function currentStateVector(
 }
 
 /**
+ * {@link currentStateVector} for many docs in ONE query: the provably current
+ * cached vectors of `docIds` (a doc missing from the map has none). The vault
+ * channel asked once per doc on every connect, about 11 queries a second in
+ * production; most connects find every doc already covered.
+ */
+export async function freshStateVectors(
+  docIds: string[],
+  db: Queryable = defaultPool,
+): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>();
+  if (docIds.length === 0) return out;
+  const { rows } = await db.query<{ doc_id: string; state_vector: Buffer }>(
+    `SELECT v.doc_id, v.state_vector
+       FROM doc_state_vectors v
+      WHERE v.doc_id = ANY($1::text[])
+        AND v.upto_update_id IS NOT DISTINCT FROM
+              (SELECT max(u.id) FROM doc_updates u WHERE u.doc_id = v.doc_id)`,
+    [docIds],
+  );
+  for (const r of rows) out.set(r.doc_id, new Uint8Array(r.state_vector));
+  return out;
+}
+
+/**
+ * The fast path of {@link loadDocDiff} on a vector it already holds: what a
+ * client with `clientStateVector` lacks against a current `cached` vector.
+ * `serverCovered` false means "ask {@link loadDocDiff}".
+ */
+export function relationToCached(
+  clientStateVector: Uint8Array,
+  cached: Uint8Array,
+): { serverCovered: boolean; clientAhead: boolean } {
+  return bytesEqual(clientStateVector, cached)
+    ? { serverCovered: true, clientAhead: false }
+    : compareStateVectors(clientStateVector, cached);
+}
+
+/**
  * Record the state vector for `docId` along with the log position it accounts
  * for. Safe to call from a read path: the pair is written together, so a stale
  * write is detected by the freshness check rather than trusted.
@@ -525,11 +565,40 @@ export async function loadDocDiff(
  * to the rest the next day instead of starving them forever, which is what the
  * old `ORDER BY id LIMIT cap` did. The answer itself is sorted by id.
  */
+/** How many empty docs one `ready` frame names at most. */
+export const EMPTY_DOCS_CAP = 2000;
+
+/** Today's rotation of the empty-doc order (the UTC day). */
+export function emptyRotation(now = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * The `cap` empty docs a frame names out of `ids`, by the same key
+ * {@link listEmptyDocs} orders on (`md5(id || ':' || rotation)`, then id),
+ * sorted by id. For a caller that already knows which docs are empty.
+ */
+export function rankEmptyIds(
+  ids: Iterable<string>,
+  cap = EMPTY_DOCS_CAP,
+  rotation: string = emptyRotation(),
+): { empty: string[]; truncated: boolean } {
+  const keyed = [...new Set(ids)].map((id) => [id, createHash("md5").update(`${id}:${rotation}`).digest("hex")] as [string, string]);
+  return cutRanked(keyed, cap);
+}
+
+function cutRanked(keyed: [string, string][], cap: number): { empty: string[]; truncated: boolean } {
+  const ranked = keyed.sort((a, b) =>
+    a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+  );
+  return { empty: ranked.slice(0, cap).map(([id]) => id).sort(), truncated: ranked.length > cap };
+}
+
 export async function listEmptyDocs(
   docIds: string[],
   db: Queryable = defaultPool,
-  cap = 2000,
-  rotation: string = new Date().toISOString().slice(0, 10),
+  cap = EMPTY_DOCS_CAP,
+  rotation: string = emptyRotation(),
 ): Promise<{ empty: string[]; truncated: boolean }> {
   if (docIds.length === 0) return { empty: [], truncated: false };
 
@@ -558,15 +627,7 @@ export async function listEmptyDocs(
   // sort the kept ids so the frame reads the same however the chunks fell.
   const byId = new Map<string, string>();
   for (const r of found) byId.set(r.id, r.k);
-  const ranked = [...byId].sort((a, b) =>
-    a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
-  );
-  const truncated = ranked.length > cap;
-  const empty = ranked
-    .slice(0, cap)
-    .map(([id]) => id)
-    .sort();
-  return { empty, truncated };
+  return cutRanked([...byId], cap);
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -581,7 +642,37 @@ export async function appendUpdate(
   update: Uint8Array,
   db: Queryable = defaultPool,
   threshold: number = config.compactionThreshold,
-  crypto?: DocCrypto,
+  given?: DocCrypto,
+): Promise<{ compacted: boolean }> {
+  let crypto = given;
+  let own: Buffer | null = null;
+  if (!crypto) {
+    try {
+      await assertWritableWithoutKey(docId, crypto, db);
+    } catch (err) {
+      if (!(err instanceof KeyRequiredError)) throw err;
+      // Keyed since this writer looked: sealed with the server's copy. No
+      // copy: refused, as before.
+      const vaultId = await vaultOfDoc(docId, db);
+      const held = vaultId ? await serverVaultKey(vaultId) : null;
+      if (!vaultId || !held) throw err;
+      own = held.key;
+      crypto = { vaultId, key: held.key, generation: held.generation };
+    }
+  }
+  try {
+    return await appendWith(docId, update, db, threshold, crypto);
+  } finally {
+    own?.fill(0);
+  }
+}
+
+async function appendWith(
+  docId: string,
+  update: Uint8Array,
+  db: Queryable,
+  threshold: number,
+  crypto: DocCrypto | undefined,
 ): Promise<{ compacted: boolean }> {
   if (crypto) {
     // W3: keyed vault — only the sealed column is written.
@@ -590,7 +681,6 @@ export async function appendUpdate(
       [docId, sealDocBytes(crypto, "doc_updates.update", docId, update)],
     );
   } else {
-    await assertWritableWithoutKey(docId, crypto, db);
     await db.query(
       "INSERT INTO doc_updates (doc_id, update) VALUES ($1, $2)",
       [docId, Buffer.from(update)],

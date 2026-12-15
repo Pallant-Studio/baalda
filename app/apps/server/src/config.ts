@@ -1,4 +1,9 @@
 import "dotenv/config";
+import { parseSignupDomains } from "./auth/signup-domains.js";
+import { readSecretFiles } from "./secret-files.js";
+
+// Before anything reads a setting: `X_FILE` fills `X` (#445).
+readSecretFiles();
 
 function required(name: string, fallback?: string): string {
   const v = process.env[name] ?? fallback;
@@ -180,6 +185,10 @@ export const config = {
    *  sign-up, reset, change and `POST /api/me/password` answer 403 (http/app.ts).
    *  People sign in with Google or Microsoft only. */
   disablePasswordAuth: /^(1|true|yes|on)$/i.test(optional("DISABLE_PASSWORD_AUTH") ?? ""),
+  /** `SIGNUP_EMAIL_DOMAINS=example.com,example.org` (#447) ⇒ only addresses at
+   *  these domains may create an account, by any sign-in. Unset ⇒ anyone.
+   *  Existing accounts are never affected (auth/signup-domains.ts). */
+  signupEmailDomains: parseSignupDomains(optional("SIGNUP_EMAIL_DOMAINS")),
   /**
    * URL scheme of the desktop app this server's pages bounce into (`/open/*`,
    * `/invite/:id`, `/email-verified`, `/reset-password`). The released app

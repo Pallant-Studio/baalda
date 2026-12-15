@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from "node:crypto";
+import pg from "pg";
 import * as Y from "yjs";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pool } from "../src/db/pool.js";
@@ -8,7 +9,7 @@ import { makeVkCheck } from "../src/crypto/vk-check.js";
 import { vaultKeyCache } from "../src/crypto/key-cache.js";
 import { openDocBytes, sealDocBytes, type DocCrypto } from "../src/crypto/doc-crypto.js";
 import { backfillVault, encryptionStatus } from "../src/crypto/backfill.js";
-import {
+import { plaintextRetentionMs,
   encryptionProgress,
   nullOutHooks,
   nullOutVault,
@@ -158,6 +159,130 @@ async function dumpHits(needle: string): Promise<string[]> {
   }
   return hits;
 }
+
+describe("clean-up batches stay within their byte budget", () => {
+  beforeEach(async () => {
+    vi.stubEnv("BAALDA_VAULT_KEYS", "on");
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "0");
+    await resetDb();
+    vaultKeyCache.clear();
+    nullOutHooks.beforeWrite = () => {};
+    SECRET = `zanzibar${randomBytes(6).toString("hex")}secret`;
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  /** Seeded, so a failure names its corpus. */
+  function prng(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const CONTENT_FIELDS = ["content", "content_enc", "update", "update_enc", "snapshot", "snapshot_enc", "search_enc", "vector", "search_tokens", "ref_text"];
+  const sizeOf = (v: unknown) => (Buffer.isBuffer(v) ? v.length : typeof v === "string" ? Buffer.byteLength(v) : 0);
+
+  for (const seed of [11, 12, 13, 14]) {
+    it(`reads no more than the budget per batch and clears exactly what verifies (corpus ${seed})`, async () => {
+      const rnd = prng(seed);
+      const { vaultId, docIds, blobId } = await plaintextVault(3);
+      const words = (n: number) => Array.from({ length: n }, () => Math.floor(rnd() * 1e9).toString(36)).join(" ");
+      // Long saved texts of every size, as inline versions and checkpoint copies too.
+      const cpId = `cp-big-${seed}`;
+      await pool.query("INSERT INTO vault_checkpoints (id, vault_id, kind) VALUES ($1, $2, 'auto')", [cpId, vaultId]);
+      const big: string[] = [];
+      for (let i = 0; i < 24; i++) {
+        const docId = docIds[i % docIds.length];
+        const size = rnd() < 0.3 ? 200 + Math.floor(rnd() * 2000) : 20_000 + Math.floor(rnd() * 300_000);
+        const text = `${SECRET} ${i} ${words(Math.ceil(size / 7))}`;
+        const sha = sha256Hex(text);
+        await storeNoteText(pool, { vaultId, docId, sha, content: text });
+        if (rnd() < 0.5) {
+          await pool.query(
+            "INSERT INTO note_versions (doc_id, vault_id, content, sha256, cause) VALUES ($1, $2, $3, $4, 'idle')",
+            [docId, vaultId, text, sha],
+          );
+        }
+        if (i < docIds.length) {
+          await pool.query(
+            "INSERT INTO vault_checkpoint_docs (checkpoint_id, doc_id, sha256, content) VALUES ($1, $2, $3, $4)",
+            [cpId, docId, sha, text],
+          );
+        }
+        big.push(`${docId}:${sha}`);
+      }
+      const c = await keyVault(vaultId);
+      expect(await backfillVault(vaultId, FAST)).toBe("complete");
+      const before = await reads(vaultId, docIds, blobId, c);
+      // Some plaintext copies no longer match their sealed copy: they must stay.
+      const { rows: all } = await pool.query<{ doc_id: string; sha256: string }>(
+        "SELECT doc_id, sha256 FROM note_texts WHERE vault_id = $1 AND content <> '' ORDER BY doc_id, sha256",
+        [vaultId],
+      );
+      // Only texts no version or checkpoint reads through, so every read below stays comparable.
+      const { rows: free } = await pool.query<{ doc_id: string; sha256: string }>(
+        `SELECT t.doc_id, t.sha256 FROM note_texts t WHERE t.vault_id = $1 AND t.content <> ''
+            AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.doc_id = t.doc_id AND v.sha256 = t.sha256)
+            AND NOT EXISTS (SELECT 1 FROM vault_checkpoint_docs d WHERE d.doc_id = t.doc_id AND d.sha256 = t.sha256)
+          ORDER BY t.doc_id, t.sha256`,
+        [vaultId],
+      );
+      expect(all.length).toBeGreaterThan(free.length);
+      const kept = free.filter(() => rnd() < 0.35).map((r) => `${r.doc_id}:${r.sha256}`);
+      for (const k of kept) {
+        const [d, s] = k.split(":");
+        await pool.query("UPDATE note_texts SET content = content || ' changed' WHERE doc_id = $1 AND sha256 = $2", [d, s]);
+      }
+
+      const budget = 100_000 + Math.floor(rnd() * 900_000);
+      const batches: { rows: number; bytes: number }[] = [];
+      const recording = {
+        query: async (...args: Parameters<typeof pool.query>) => {
+          const res = await (pool.query as (...a: unknown[]) => Promise<pg.QueryResult>)(...args);
+          const sql = typeof args[0] === "string" ? args[0] : "";
+          if (/^\s*SELECT/i.test(sql) && res.rows?.length) {
+            let bytes = 0;
+            for (const r of res.rows) for (const f of CONTENT_FIELDS) bytes += sizeOf((r as Record<string, unknown>)[f]);
+            if (bytes > 0) batches.push({ rows: res.rows.length, bytes });
+          }
+          return res;
+        },
+        connect: () => pool.connect(),
+      };
+      await nullOutVault(vaultId, { ...RUN, db: recording as unknown as typeof pool, batchBytes: budget });
+
+      // Every read that carried text stayed within the budget (one row alone may pass it).
+      const over = batches.filter((b) => b.rows > 1 && b.bytes > budget);
+      expect(over).toEqual([]);
+      // Exactly the rows whose copies differ keep their plaintext.
+      const { rows: left } = await pool.query<{ doc_id: string; sha256: string }>(
+        "SELECT doc_id, sha256 FROM note_texts WHERE vault_id = $1 AND content <> '' ORDER BY doc_id, sha256",
+        [vaultId],
+      );
+      expect(left.map((r) => `${r.doc_id}:${r.sha256}`).sort()).toEqual([...kept].sort());
+      const { rows: inline } = await pool.query(
+        "SELECT count(*)::int AS n FROM note_versions WHERE vault_id = $1 AND content IS NOT NULL",
+        [vaultId],
+      );
+      expect(inline[0].n).toBe(0);
+      const { rows: cps } = await pool.query(
+        "SELECT count(*)::int AS n FROM vault_checkpoint_docs WHERE checkpoint_id = $1 AND content IS NOT NULL",
+        [cpId],
+      );
+      expect(cps[0].n).toBe(0);
+      // Everything still reads the same, the changed rows aside.
+      const after = await reads(vaultId, docIds, blobId, c);
+      expect(after.versions).toEqual(before.versions);
+      expect(after.checkpoints.sort()).toEqual(before.checkpoints.sort());
+      expect(after.states).toEqual(before.states);
+      expect(after.search).toEqual(before.search);
+      expect(big.length).toBe(24);
+    });
+  }
+});
 
 describe("plaintext null-out + converting compaction (W3)", () => {
   beforeEach(async () => {
@@ -358,6 +483,49 @@ describe("plaintext null-out + converting compaction (W3)", () => {
     expect(rows[0].snapshot_enc).toBeNull();
   });
 
+  it("while the retention period runs, the plaintext count runs once a day, not every hour", async () => {
+    const { vaultId } = await plaintextVault(2);
+    await keyVault(vaultId);
+    expect(await backfillVault(vaultId, FAST)).toBe("complete");
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "30");
+    const hour = 60 * 60_000;
+    const t0 = Date.now();
+    // Every query, through the pool or on a connection of its own (the count's).
+    const spy = vi.spyOn(pg.Client.prototype, "query");
+    const counts = () => spy.mock.calls.filter(([sql]) => typeof sql === "string" && sql.includes("vector IS NOT NULL OR search_tokens IS NOT NULL OR ref_text")).length;
+    const run = (at: number) => nullOutVault(vaultId, { throttleMs: 0, now: () => at });
+    expect(await run(t0)).toBe("waiting");
+    expect(counts()).toBe(1);
+    // Hourly ticks for most of a day: no new count.
+    for (let h = 1; h < 24; h++) expect(await run(t0 + h * hour + 1)).toBe("waiting");
+    expect(counts()).toBe(1);
+    // A day on: counted again.
+    expect(await run(t0 + 24 * hour + 2)).toBe("waiting");
+    expect(counts()).toBe(2);
+    spy.mockRestore();
+  });
+
+  it("a vault whose counts outlast the pool's statement limit still clears (they run under a longer limit)", async () => {
+    const { vaultId, docIds, blobId } = await plaintextVault(2);
+    const c = await keyVault(vaultId);
+    expect(await backfillVault(vaultId, FAST)).toBe("complete");
+    const before = await reads(vaultId, docIds, blobId, c);
+    // The pool answers like a short statement limit on a big vault: every
+    // whole-vault count it is asked runs out of time. A count on a connection
+    // of its own (its own, longer limit) is answered.
+    const timedOut = () => Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const isCount = (sql: unknown) => typeof sql === "string" && /\(SELECT count\(\*\) FROM doc_updates/.test(sql);
+    let refused = 0;
+    const db = {
+      query: (sql: string, params?: unknown[]) => (isCount(sql) ? (refused++, Promise.reject(timedOut())) : pool.query(sql, params)),
+      connect: () => pool.connect(),
+    };
+    expect(await nullOutVault(vaultId, { ...RUN, db: db as never })).toBe("sealed");
+    expect(refused).toBe(0);
+    expect((await plaintextStatus(vaultId)).total).toBe(0);
+    expect(await reads(vaultId, docIds, blobId, c)).toEqual(before);
+  });
+
   it("a vault keyed from creation is sealed at once", async () => {
     const orgId = await seedOrg("Fresh", `fresh-${Date.now()}`);
     const vaultId = await seedVault(orgId);
@@ -368,5 +536,25 @@ describe("plaintext null-out + converting compaction (W3)", () => {
     expect(await nullOutVault(vaultId, RUN)).toBe("sealed");
     expect(await encryptionProgress(vaultId)).toEqual({ fullyEncrypted: true, plaintextRemaining: 0 });
     doc.destroy();
+  });
+});
+
+
+describe("how long the old copies wait", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const DAY = 24 * 60 * 60_000;
+  it("waits 7 days by default and for anything that is not a number of days", () => {
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "");
+    expect(plaintextRetentionMs()).toBe(7 * DAY);
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "soon");
+    expect(plaintextRetentionMs()).toBe(7 * DAY);
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "-1");
+    expect(plaintextRetentionMs()).toBe(7 * DAY);
+  });
+  it("takes a set number of days, 0 included", () => {
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "0");
+    expect(plaintextRetentionMs()).toBe(0);
+    vi.stubEnv("VAULT_PLAINTEXT_RETENTION_DAYS", "30");
+    expect(plaintextRetentionMs()).toBe(30 * DAY);
   });
 });

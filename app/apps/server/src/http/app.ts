@@ -1,4 +1,6 @@
 import { getSession } from "./session.js";
+import { bumpVaultSetGeneration } from "../permissions/set-builds.js";
+import { heavyAdmission } from "./admission.js";
 import { auditRequestActor, attributeMembershipEvent } from "../audit/access.js";
 import { accessAuditRoutes } from "./routes/access-audit.js";
 import { Hono } from "hono";
@@ -7,6 +9,7 @@ import { NOTES_WITH_STATE_FEATURE } from "../registry/seed-on-register.js";
 import { FOLDER_CYCLE_FEATURE, FOLDER_DELETE_IF_EMPTY_FEATURE, FOLDER_SWAP_FEATURE } from "../registry/tree-ops.js";
 import { BOOTSTRAP_ONLY_FEATURE } from "./routes/bootstrap.js";
 import { compress } from "hono/compress";
+import { notModified } from "./not-modified.js";
 import { cors } from "hono/cors";
 import { requestBodyLimit } from "./body-limits.js";
 import { oAuthDiscoveryMetadata, oAuthProtectedResourceMetadata } from "better-auth/plugins";
@@ -54,13 +57,18 @@ import { SITE_ICON_PNG_BASE64 } from "../site-icon.js";
 import { bugReportRoutes } from "./routes/bug-reports.js";
 import { createShareRoutes, type ShareDeps } from "./routes/shares.js";
 import { createOrgRoutes } from "./routes/orgs.js";
+import { createVaultTransferRoutes, VAULT_TRANSFER_FEATURE } from "./routes/vault-transfer.js";
+import { createAccountDeleteRoutes, DELETE_ACCOUNT_FEATURE } from "./routes/account-delete.js";
 import { AGENT_ACCOUNTS_FEATURE, createAgentRoutes } from "./routes/agents.js";
+import { TOKEN_COPY_FEATURE } from "../mcp/token-secret.js";
 import { createVaultKeyRoutes } from "./routes/vault-keys.js";
 import { createKeyRecoveryRoutes } from "./routes/key-recovery.js";
+import { createComputerRoutes, isUnconfirmedSignIn, SIGN_IN_NOT_CONFIRMED } from "./routes/computers.js";
 import { createMessageRoutes, MESSAGES_FEATURE } from "./routes/messages.js";
 import { createMcpKeyRoutes } from "./routes/mcp-keys.js";
 import { vaultKeyHeader } from "../crypto/transport.js";
-import { vaultKeysEnabled, VAULT_KEYS_FEATURE } from "../crypto/config.js";
+import { VAULT_KEYS_FEATURE } from "../crypto/config.js";
+import { clientHeldKeysAdvertised, SERVER_KEYS_FEATURE, serverKeysOn } from "../crypto/server-keys.js";
 import { graphRoutes } from "./routes/graph.js";
 import { createMcpRoutes } from "./routes/mcp.js";
 import { createRepairRoutes } from "./routes/repair.js";
@@ -255,7 +263,22 @@ function isManagedService(): boolean {
   }
 }
 
-export function createApp(deps: AppDeps): Hono {
+export function createApp(given: AppDeps): Hono {
+  // Every access or structure change a route reports moves the vault's
+  // readable-set generation first, whatever the caller wired behind it
+  // (`permissions/set-builds.ts`): a set built before the change is never
+  // joined or reused after it.
+  const deps: AppDeps = {
+    ...given,
+    onAclChanged: (vaultId, users) => {
+      bumpVaultSetGeneration(vaultId);
+      given.onAclChanged(vaultId, users);
+    },
+    onRegistryChanged: (vaultId, originId) => {
+      bumpVaultSetGeneration(vaultId);
+      given.onRegistryChanged(vaultId, originId);
+    },
+  };
   const app = new Hono();
 
   // CORS must run before any route (incl. Better Auth) so cross-origin browser
@@ -306,12 +329,22 @@ export function createApp(deps: AppDeps): Hono {
         "X-Baalda-Docs",
         "X-Baalda-Bytes",
         "ETag",
+        // "Server busy, try again in N seconds": without this the webview hides
+        // it and the app falls back to its own, shorter, waits.
+        "Retry-After",
       ],
+      // Lets the webview reuse a preflight instead of sending an OPTIONS before
+      // every call: without it half of all requests were preflights. Browsers
+      // cap it (WebKit 10 min, Chromium 2 h); the answer never varies by user.
+      maxAge: 7200,
     }),
   );
 
   // Every request body is bounded before a route reads it (http/body-limits.ts).
   app.use("*", requestBodyLimit());
+
+  // Listings and MCP calls take turns once many run at once (http/admission.ts).
+  app.use("/api/*", heavyAdmission());
 
   // Baseline safety headers on everything this server answers, where a route
   // did not set its own: no type sniffing, no address of our pages (a reset
@@ -358,6 +391,10 @@ export function createApp(deps: AppDeps): Hono {
     return compressor(c, next);
   });
 
+  // Inside compression, so the hash is of the plain JSON and a 304 has no body
+  // to compress (http/not-modified.ts).
+  app.use("/api/*", notModified());
+
   // `features`: what this server accepts beyond the base protocol, so a desktop
   // can pick a path with one call per server URL instead of wasting a chunk on
   // an old server. `notes-with-state` = `notes/batch` and `POST /api/notes` take
@@ -390,6 +427,8 @@ export function createApp(deps: AppDeps): Hono {
         // Access groups (migration 097, `routes/groups.ts`).
         ACCESS_GROUPS_FEATURE,
         AGENT_ACCOUNTS_FEATURE,
+        // A token can be copied again (mcp/token-secret.ts).
+        TOKEN_COPY_FEATURE,
         SKILLS_FEATURE,
         SKILL_ACCESS_FEATURE,
         // In-app messages (`/api/messages`, docs/MESSAGES.md).
@@ -410,8 +449,15 @@ export function createApp(deps: AppDeps): Hono {
         BAALDAIGNORE_FEATURE,
         // `POST /api/orgs/:orgId/join-code/rotate`: a new code, the old one stops.
         "join-code-rotate",
-        // Client-held vault keys (W3), only while BAALDA_VAULT_KEYS is on.
-        ...(vaultKeysEnabled() ? [VAULT_KEYS_FEATURE] : []),
+        VAULT_TRANSFER_FEATURE,
+        DELETE_ACCOUNT_FEATURE,
+        // The client-held key protocol older desktops follow: listed only while
+        // some keyed vault still has no server copy (crypto/server-keys.ts), so
+        // their keys keep reaching the server; after that they simply sync.
+        ...(clientHeldKeysAdvertised() ? [VAULT_KEYS_FEATURE] : []),
+        // The server holds every vault key itself: a desktop brings no key,
+        // and never waits for one.
+        ...(serverKeysOn() ? [SERVER_KEYS_FEATURE] : []),
       ],
     }),
   );
@@ -514,8 +560,27 @@ export function createApp(deps: AppDeps): Hono {
   // the old password's unlock key, so it can never open again: clear it (the
   // reset path does the same in `onPasswordReset`). Session read BEFORE the
   // handler, which may revoke it (`revokeOtherSessions`).
+  // A new sign-in nobody has answered yet may not end the account's older
+  // sign-ins (http/routes/computers.ts): a stranger who got in must not be able
+  // to sign the owner out and bury the notice about themselves. "Forgot
+  // password" (which signs every computer out) stays open to everyone.
+  for (const path of ["/api/auth/revoke-session", "/api/auth/revoke-sessions", "/api/auth/revoke-other-sessions"]) {
+    app.post(path, async (c) => {
+      const r = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
+      const sid = (r?.session as { id?: string } | undefined)?.id;
+      if (sid && (await isUnconfirmedSignIn(sid))) return c.json(SIGN_IN_NOT_CONFIRMED, 403);
+      return auth.handler(c.req.raw);
+    });
+  }
   app.post("/api/auth/change-password", async (c) => {
     const session = await getSession(c);
+    const wantsRevoke = ((await c.req.raw.clone().json().catch(() => null)) as { revokeOtherSessions?: unknown } | null)
+      ?.revokeOtherSessions === true;
+    if (wantsRevoke) {
+      const r = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
+      const sid = (r?.session as { id?: string } | undefined)?.id;
+      if (sid && (await isUnconfirmedSignIn(sid))) return c.json(SIGN_IN_NOT_CONFIRMED, 403);
+    }
     const res = await auth.handler(c.req.raw);
     if (res.ok && session) {
       await clearPasswordWrap(session.userId).catch((err: unknown) =>
@@ -646,6 +711,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/api/*", vaultKeyHeader);
   app.route("/api", createVaultKeyRoutes());
   app.route("/api", createKeyRecoveryRoutes());
+  app.route("/api", createComputerRoutes());
   app.route("/api", createMcpKeyRoutes());
   app.route(
     "/api",
@@ -726,6 +792,8 @@ export function createApp(deps: AppDeps): Hono {
       billingProvider,
     }),
   );
+  app.route("/api", createVaultTransferRoutes({ disconnectDoc: deps.disconnectDoc, onAclChanged: deps.onAclChanged }));
+  app.route("/api", createAccountDeleteRoutes({ disconnectDoc: deps.disconnectDoc, onAclChanged: deps.onAclChanged, billingProvider }));
   app.route(
     "/api",
     createAgentRoutes({ disconnectDoc: deps.disconnectDoc, onAclChanged: deps.onAclChanged, billingProvider }),

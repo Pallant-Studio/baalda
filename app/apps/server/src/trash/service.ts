@@ -343,6 +343,8 @@ export async function purgeExpiredTrash(
   db: Queryable = defaultPool,
   /** Only these notes (a delete that just committed); default: every one due. */
   onlyIds?: readonly string[],
+  /** At most this many per call: each purge drops their content in a few statements. */
+  limit: number = PURGE_BATCH,
 ): Promise<string[]> {
   if (onlyIds && onlyIds.length === 0) return [];
   // A deleted note is deleted (decided 2026-11-19): a delete now sets
@@ -355,14 +357,14 @@ export async function purgeExpiredTrash(
           AND purge_after IS NOT NULL AND purge_after <= COALESCE($2::timestamptz, now())
           AND ($1::text[] IS NULL OR id = ANY($1::text[]))
         ORDER BY purge_after ASC
-        LIMIT 5000
+        LIMIT $3
      )
      UPDATE notes n SET purged_at = now()
        FROM due
       WHERE n.id = due.id AND n.deleted_at IS NOT NULL AND n.purged_at IS NULL
         AND n.purge_after IS NOT NULL AND n.purge_after <= COALESCE($2::timestamptz, now())
      RETURNING n.id, n.vault_id`,
-    [onlyIds ? [...onlyIds] : null, now ?? null],
+    [onlyIds ? [...onlyIds] : null, now ?? null, limit],
   );
   const ids = rows.map((r) => r.id);
   if (ids.length === 0) return [];
@@ -401,7 +403,8 @@ export async function scrubPurgedContent(
     `SELECT n.id FROM notes n
       WHERE n.purged_at IS NOT NULL AND n.deleted_at IS NOT NULL
         AND ($1::text[] IS NULL OR n.id = ANY($1::text[]))
-        AND ($1::text[] IS NOT NULL OR n.purged_at > now() - interval '2 hours')
+        -- The daily safety net looks back a day and a bit.
+        AND ($1::text[] IS NOT NULL OR n.purged_at > now() - interval '26 hours')
         AND (EXISTS (SELECT 1 FROM doc_updates u WHERE u.doc_id = n.id)
           OR EXISTS (SELECT 1 FROM doc_snapshots s WHERE s.doc_id = n.id))`,
     [onlyIds ? [...onlyIds] : null],
@@ -409,6 +412,23 @@ export async function scrubPurgedContent(
   const ids = rows.map((r) => r.id);
   if (ids.length > 0) await dropContent(ids, db);
   return ids.length;
+}
+
+/** Notes purged per statement chain: a large delete is purged in steps. */
+export const PURGE_BATCH = 1000;
+
+/**
+ * Purge every due note (or every due one of `onlyIds`), `PURGE_BATCH` at a
+ * time; returns how many. Before, one call took 5000 and a bigger delete
+ * waited a day for the rest.
+ */
+export async function purgeAllDue(onlyIds?: readonly string[], db: Queryable = defaultPool): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const purged = await purgeExpiredTrash(undefined, db, onlyIds, PURGE_BATCH);
+    total += purged.length;
+    if (purged.length < PURGE_BATCH) return total;
+  }
 }
 
 /** When the just-deleted notes are checked once more for late writes. */
@@ -419,24 +439,41 @@ export const SCRUB_AFTER_DELETE_MS = 60_000;
 export const PURGE_AFTER_DELETE_MS = 2_000;
 
 /**
- * Purge notes a delete just removed. Off the response path; the hourly sweep
+ * Purge notes a delete just removed. Off the response path; the daily sweep
  * (`scheduler.ts`) catches anything this misses (a crash, a transaction that
- * committed after the timer). Deleted means deleted: no Trash, no restore.
+ * committed after the timer; it also runs once after every start). Deleted
+ * means deleted: no Trash, no restore.
  */
 export function purgeDeletedSoon(ids: readonly string[]): void {
   if (ids.length === 0) return;
   const batch = [...ids];
+  // Only the vaults these notes were in: with no vault named, every delete
+  // anywhere on the server re-judged every vault with attachments waiting
+  // (a keyed vault nobody has open waits for its key, so it was judged again
+  // on each one). Other vaults are reached by their own deletes, their upkeep
+  // and the daily sweep.
+  const vaultsOf = async (): Promise<string[]> => {
+    const { rows } = await defaultPool.query<{ vault_id: string }>(
+      "SELECT DISTINCT vault_id FROM notes WHERE id = ANY($1::text[])",
+      [batch],
+    );
+    return rows.map((r) => r.vault_id);
+  };
+  const cleanUp = async (): Promise<void> => {
+    const vaults = await vaultsOf();
+    if (vaults.length > 0) await processAttachmentCleanup(vaults);
+  };
   const t = setTimeout(() => {
-    void purgeExpiredTrash(undefined, defaultPool, batch)
-      .then((purged) => (purged.length > 0 ? processAttachmentCleanup() : 0))
+    void purgeAllDue(batch)
+      .then((purged) => (purged > 0 ? cleanUp() : undefined))
       .catch((err) => console.error("[trash] purging just-deleted notes failed:", err));
   }, PURGE_AFTER_DELETE_MS);
   if (typeof t.unref === "function") t.unref();
   const late = setTimeout(() => {
     void scrubPurgedContent(batch)
       // A second chance for attachments the first pass deferred (a teammate's
-      // note edited but not yet re-indexed); the hourly sweep is the backstop.
-      .then(() => processAttachmentCleanup())
+      // note edited but not yet re-indexed); the daily sweep is the backstop.
+      .then(() => cleanUp())
       .catch((err) => console.error("[trash] scrubbing late writes failed:", err));
   }, SCRUB_AFTER_DELETE_MS);
   if (typeof late.unref === "function") late.unref();

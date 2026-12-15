@@ -1,16 +1,17 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type pg from "pg";
 import { pool as defaultPool } from "../db/pool.js";
-import { orgRole } from "../permissions/lookup.js";
 import { vaultKeysEnabled } from "../crypto/config.js";
 import { resolveTokenKeys, storeTokenWraps, type HeldKey } from "./token-keys.js";
+import { keepTokenSecret } from "./token-secret.js";
 
 /**
  * MCP access tokens (migration 006).
  *
  * A token authenticates an AI client to POST /api/mcp AS one user WITHIN one
- * vault. We persist only sha256(token) so a DB leak can't reveal live
- * tokens; the plaintext is shown to the human exactly once, at creation.
+ * vault. It is found by sha256(token); the token itself is kept only sealed
+ * with a vault key the server holds (mcp/token-secret.ts), so it can be
+ * copied again.
  */
 
 type Queryable = Pick<pg.Pool, "query">;
@@ -29,6 +30,8 @@ export interface McpTokenRow {
   useCount: number;
   /** The last client's User-Agent, so the UI can name the connection. */
   lastClient: string | null;
+  /** The token can be copied again (kept when it was made). */
+  copyable: boolean;
 }
 
 export interface McpAuth {
@@ -80,6 +83,7 @@ export async function createMcpToken(
     [id, auth.userId, auth.organizationId, name, hashToken(token), tokenPrefix],
   );
   if (vaultKeys.length > 0) await storeTokenWraps(token, id, vaultKeys, db);
+  const copyable = await keepTokenSecret(id, auth.organizationId, token, db, vaultKeys);
   return {
     token,
     row: {
@@ -90,8 +94,87 @@ export async function createMcpToken(
       lastUsedAt: null,
       useCount: 0,
       lastClient: null,
+      copyable,
     },
   };
+}
+
+// ── usage stamps, written in batches ───────────────────────────────────────
+// Every MCP request stamped `last_used_at` and every tool call bumped
+// `use_count`: two row updates per call (each a dead row to vacuum). They are gathered here and written together every
+// {@link MCP_USAGE_FLUSH_MS}; every reader of these columns in this process
+// flushes first, so what it shows is exact.
+
+export const MCP_USAGE_FLUSH_MS = 30_000;
+
+interface PendingUse {
+  /** ms of the latest request, when there was one to stamp. */
+  usedAt: number | null;
+  client: string | null;
+  count: number;
+}
+
+const pendingUse = new Map<string, PendingUse>();
+let usageTimer: ReturnType<typeof setTimeout> | null = null;
+
+function noteUse(tokenId: string, use: Partial<PendingUse>, db: Queryable): void {
+  const cur = pendingUse.get(tokenId) ?? { usedAt: null, client: null, count: 0 };
+  if (use.usedAt != null) cur.usedAt = Math.max(cur.usedAt ?? 0, use.usedAt);
+  if (use.client) cur.client = use.client;
+  cur.count += use.count ?? 0;
+  pendingUse.set(tokenId, cur);
+  if (!usageTimer) {
+    usageTimer = setTimeout(() => {
+      usageTimer = null;
+      void flushMcpTokenUsage(db);
+    }, MCP_USAGE_FLUSH_MS);
+    usageTimer.unref?.();
+  }
+}
+
+/** Write every gathered stamp and count now (one statement). Never throws. */
+export async function flushMcpTokenUsage(db: Queryable = defaultPool): Promise<void> {
+  if (pendingUse.size === 0) return;
+  const batch = [...pendingUse.entries()];
+  pendingUse.clear();
+  try {
+    await db.query(
+      `UPDATE mcp_tokens t
+          SET last_used_at = CASE WHEN u.used_at IS NULL THEN t.last_used_at
+                                  ELSE GREATEST(coalesce(t.last_used_at, '-infinity'), to_timestamp(u.used_at / 1000.0)) END,
+              last_client = COALESCE(u.client, t.last_client),
+              use_count = t.use_count + u.n
+         FROM unnest($1::text[], $2::float8[], $3::text[], $4::int[]) AS u(id, used_at, client, n)
+        WHERE t.id = u.id`,
+      [
+        batch.map(([id]) => id),
+        batch.map(([, u]) => u.usedAt),
+        batch.map(([, u]) => u.client),
+        batch.map(([, u]) => u.count),
+      ],
+    );
+  } catch {
+    // Keep what was not written (a busy pool, a restart of the database) for
+    // the next flush: dropped, every token's use count lost 30 s of calls for
+    // good. Merged, since calls may have been noted while the write ran.
+    for (const [id, u] of batch) {
+      const cur = pendingUse.get(id);
+      if (!cur) {
+        pendingUse.set(id, u);
+        continue;
+      }
+      if (u.usedAt != null) cur.usedAt = Math.max(cur.usedAt ?? 0, u.usedAt);
+      cur.client ??= u.client;
+      cur.count += u.count;
+    }
+    if (!usageTimer && pendingUse.size > 0) {
+      usageTimer = setTimeout(() => {
+        usageTimer = null;
+        void flushMcpTokenUsage(db);
+      }, MCP_USAGE_FLUSH_MS);
+      usageTimer.unref?.();
+    }
+  }
 }
 
 /** List a user's tokens for one vault (never returns hashes). */
@@ -99,6 +182,7 @@ export async function listMcpTokens(
   auth: McpAuth,
   db: Queryable = defaultPool,
 ): Promise<McpTokenRow[]> {
+  await flushMcpTokenUsage(db);
   const { rows } = await db.query<{
     id: string;
     name: string;
@@ -107,8 +191,10 @@ export async function listMcpTokens(
     last_used_at: string | null;
     use_count: number;
     last_client: string | null;
+    copyable: boolean;
   }>(
-    `SELECT id, name, token_prefix, created_at, last_used_at, use_count, last_client
+    `SELECT id, name, token_prefix, created_at, last_used_at, use_count, last_client,
+            secret_enc IS NOT NULL AS copyable
        FROM mcp_tokens
       WHERE user_id = $1 AND organization_id = $2
       ORDER BY created_at DESC`,
@@ -123,6 +209,7 @@ export async function listMcpTokens(
     // pg returns INTEGER as a JS number, but coerce defensively.
     useCount: Number(r.use_count ?? 0),
     lastClient: r.last_client,
+    copyable: !!r.copyable,
   }));
 }
 
@@ -160,29 +247,34 @@ export async function verifyMcpToken(
   meta?: { client?: string | null },
 ): Promise<McpAuth | null> {
   if (!token || !token.startsWith(PREFIX)) return null;
+  // Membership can be revoked after the token was minted, so it is re-checked
+  // every time, in the same statement as the token: token_hash is UNIQUE and
+  // (organizationId, userId) is UNIQUE on member (migration 011), so this is
+  // at most one row, and role is NULL exactly when orgRole() would say none.
   const { rows } = await db.query<{
     id: string;
     user_id: string;
     organization_id: string;
+    role: string | null;
   }>(
-    "SELECT id, user_id, organization_id FROM mcp_tokens WHERE token_hash = $1",
+    `SELECT t.id, t.user_id, t.organization_id, m.role
+       FROM mcp_tokens t
+       LEFT JOIN LATERAL (
+         SELECT role FROM member
+          WHERE "organizationId" = t.organization_id AND "userId" = t.user_id LIMIT 1
+       ) m ON true
+      WHERE t.token_hash = $1`,
     [hashToken(token)],
   );
   const row = rows[0];
   if (!row) return null;
-
-  // Membership can be revoked after the token was minted — re-check every time.
-  const role = await orgRole(row.organization_id, row.user_id, db);
-  if (!role) return null;
+  if (!row.role) return null;
 
   // Best-effort activity stamp; never block the request on it. use_count is NOT
   // bumped here — that happens per tools/call via bumpMcpTokenUsage so the count
   // reflects real work, not initialize/tools-list handshakes.
   const client = meta?.client ? meta.client.slice(0, CLIENT_MAX) : null;
-  db.query(
-    "UPDATE mcp_tokens SET last_used_at = now(), last_client = COALESCE($2, last_client) WHERE id = $1",
-    [row.id, client],
-  ).catch(() => {});
+  noteUse(row.id, { usedAt: Date.now(), client }, db);
 
   const auth: McpAuth = { userId: row.user_id, organizationId: row.organization_id, tokenId: row.id };
   if (vaultKeysEnabled()) {
@@ -203,8 +295,5 @@ export function bumpMcpTokenUsage(
   db: Queryable = defaultPool,
 ): void {
   if (count <= 0) return;
-  db.query("UPDATE mcp_tokens SET use_count = use_count + $2 WHERE id = $1", [
-    tokenId,
-    count,
-  ]).catch(() => {});
+  noteUse(tokenId, { count }, db);
 }

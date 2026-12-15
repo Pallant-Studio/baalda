@@ -8,7 +8,7 @@
 // ZERO DATA LOSS — the rules this file never breaks:
 //   · Runs for a vault only when it is keyed, its backfill is complete AND a
 //     fresh `encryptionStatus` count says every sealable row has its sealed
-//     copy, and `VAULT_PLAINTEXT_RETENTION_DAYS` (default 30) have passed since
+//     copy, and `VAULT_PLAINTEXT_RETENTION_DAYS` (default 7) have passed since
 //     that completion. Any late plaintext resets the backfill's completion, so
 //     the clock starts over.
 //   · Per row: open the sealed copy with the held key and compare it BYTE FOR
@@ -66,17 +66,35 @@ export const NULL_OUT_TABLES = [
 export type NullOutTable = (typeof NULL_OUT_TABLES)[number];
 
 export const NULL_OUT_BATCH = 200;
+/**
+ * Bytes one batch reads at most (a single bigger row is still read, alone).
+ * Rows are sized before they are read: two hundred long saved texts made one
+ * batch too slow to finish within the statement limit.
+ */
+export const NULL_OUT_BATCH_BYTES = 16 * 1024 * 1024;
 /** Pause between batches, so a big vault leaves the pool to live traffic. */
 export const NULL_OUT_THROTTLE_MS = 50;
 /** Ids logged per table per pass for rows kept on a mismatch (the rest are counted). */
 const MISMATCH_IDS_LOGGED = 10;
 /** A finished pass is repeated at most this often per vault. */
 export const NULL_OUT_RECHECK_MS = 60 * 60_000;
-export const DEFAULT_RETENTION_DAYS = 30;
+/** While the retention period runs, the plaintext count runs at most this often. */
+export const NULL_OUT_WAITING_COUNT_MS = 24 * 60 * 60_000;
+/** Shortened from 30 on 2026-12-09: the per-row check already proves each sealed copy; a week is left to catch anything else. */
+export const DEFAULT_RETENTION_DAYS = 7;
+/**
+ * The plaintext and sealable-row counts are full scans of a vault's rows: on a
+ * vault of tens of thousands of notes they take 20-45 s, past the pool's 15 s
+ * statement limit, so they run on their own connection with the same limit as
+ * the backfill's recount (before, the biggest vault's clean-up timed out every
+ * hour and never started). A literal, not an import: backfill.ts imports this
+ * module, and the cycle would read the value before it is set.
+ */
+export const NULL_OUT_COUNT_TIMEOUT_MS = 120_000;
 
 /**
  * `VAULT_PLAINTEXT_RETENTION_DAYS`: days between a verified-complete backfill
- * and the null-out. Default 30; 0 allowed (tests, staging). Anything that is
+ * and the null-out. Default 7; 0 allowed (tests, staging). Anything that is
  * not a non-negative number falls back to the default (the safe direction).
  */
 export function plaintextRetentionMs(): number {
@@ -180,30 +198,70 @@ async function sealedIsCurrent(
 const VAULT_DOCS = `(SELECT id FROM notes WHERE vault_id = $1 UNION ALL SELECT id FROM files WHERE vault_id = $1)`;
 
 interface BatchResult {
-  rows: number;
+  /** The cursor after this batch (the last row it looked at). */
   last: string | null;
+  /** No rows are left after `last`. */
+  done: boolean;
 }
 
+interface SizedKey {
+  bytes: string | number | null;
+}
+
+/**
+ * How many of the next rows one batch takes: as many as fit
+ * `NULL_OUT_BATCH_BYTES`, at least one. `end` = the scan found no more rows.
+ */
+export function fitBatch(sizes: SizedKey[], limit: number, budget: number): { take: number; end: boolean } {
+  let used = 0;
+  let take = 0;
+  for (const s of sizes) {
+    const b = Number(s.bytes ?? 0);
+    if (take > 0 && used + b > budget) break;
+    used += b;
+    take += 1;
+  }
+  return { take, end: sizes.length < limit && take === sizes.length };
+}
+
+/**
+ * One batch of one table. Rows are chosen by their keys and sizes first (no
+ * text is read), then only the rows that fit the byte budget are read whole:
+ * a note's saved texts can each run to megabytes, and a fixed number of them
+ * read at once took longer than the statement limit (the pass then failed at
+ * the same place every time) and held all of it in memory at once.
+ */
 async function batch(
   table: NullOutTable,
   c: DocCrypto,
   after: string | null,
   limit: number,
+  budget: number,
   db: Queryable,
   counts: NullOutCounts,
 ): Promise<BatchResult> {
   switch (table) {
     case "doc_updates": {
-      const { rows } = await db.query<{ id: string; doc_id: string; update: Buffer; update_enc: Buffer }>(
+      const { rows: sized } = await db.query<{ id: string } & SizedKey>(
         // ORDER BY the bigint COLUMN (qualified): a bare `id` would sort by the
         // text alias ("10" < "9"), and the numeric keyset cursor then skipped
         // every row numerically below a batch's lexicographic last id.
-        `SELECT u.id::text AS id, u.doc_id, u.update, u.update_enc FROM doc_updates u
+        `SELECT u.id::text AS id, octet_length(u.update) + octet_length(u.update_enc) AS bytes FROM doc_updates u
           WHERE u.doc_id IN ${VAULT_DOCS} AND u.id > $2::bigint
             AND u.update IS NOT NULL AND u.update_enc IS NOT NULL
           ORDER BY u.id LIMIT $3`,
         [c.vaultId, after ?? "0", limit],
       );
+      const { take, end } = fitBatch(sized, limit, budget);
+      const picked = sized.slice(0, take);
+      const { rows } = take
+        ? await db.query<{ id: string; doc_id: string; update: Buffer; update_enc: Buffer }>(
+            `SELECT u.id::text AS id, u.doc_id, u.update, u.update_enc FROM doc_updates u
+              WHERE u.id = ANY($1::bigint[]) AND u.update IS NOT NULL AND u.update_enc IS NOT NULL
+              ORDER BY u.id`,
+            [picked.map((r) => r.id)],
+          )
+        : { rows: [] };
       for (const r of rows) {
         const opened = tryOpen(() => openDocBytes(c, "doc_updates.update", r.doc_id, r.update_enc, null) ?? Buffer.alloc(0));
         if (!opened || !opened.equals(r.update)) {
@@ -221,16 +279,26 @@ async function batch(
           r.doc_id,
         );
       }
-      return { rows: rows.length, last: rows.at(-1)?.id ?? after };
+      return { last: picked.at(-1)?.id ?? after, done: end };
     }
     case "doc_snapshots": {
-      const { rows } = await db.query<{ doc_id: string; snapshot: Buffer; snapshot_enc: Buffer; seq: string | null }>(
-        `SELECT doc_id, snapshot, snapshot_enc, seq::text AS seq FROM doc_snapshots
+      const { rows: sized } = await db.query<{ doc_id: string } & SizedKey>(
+        `SELECT doc_id, octet_length(snapshot) + octet_length(snapshot_enc) AS bytes FROM doc_snapshots
           WHERE doc_id IN ${VAULT_DOCS} AND doc_id > $2
             AND snapshot IS NOT NULL AND snapshot_enc IS NOT NULL
           ORDER BY doc_id LIMIT $3`,
         [c.vaultId, after ?? "", limit],
       );
+      const { take, end } = fitBatch(sized, limit, budget);
+      const picked = sized.slice(0, take);
+      const { rows } = take
+        ? await db.query<{ doc_id: string; snapshot: Buffer; snapshot_enc: Buffer; seq: string | null }>(
+            `SELECT doc_id, snapshot, snapshot_enc, seq::text AS seq FROM doc_snapshots
+              WHERE doc_id = ANY($1::text[]) AND snapshot IS NOT NULL AND snapshot_enc IS NOT NULL
+              ORDER BY doc_id`,
+            [picked.map((r) => r.doc_id)],
+          )
+        : { rows: [] };
       for (const r of rows) {
         const opened = tryOpen(
           () => openDocBytes(c, "doc_snapshots.snapshot", r.doc_id, r.snapshot_enc, null) ?? Buffer.alloc(0),
@@ -250,28 +318,41 @@ async function batch(
           r.doc_id,
         );
       }
-      return { rows: rows.length, last: rows.at(-1)?.doc_id ?? after };
+      return { last: picked.at(-1)?.doc_id ?? after, done: end };
     }
     case "note_index":
     case "blob_text": {
       const isNote = table === "note_index";
       const keyCol = isNote ? "doc_id" : "blob_id";
       const refCol = isNote ? ", ref_text" : ", NULL::text AS ref_text";
-      const { rows } = await db.query<{
-        key: string;
-        content: string;
-        vector: string | null;
-        search_tokens: string | null;
-        ref_text: string | null;
-        search_enc: Buffer;
-      }>(
-        `SELECT ${keyCol} AS key, content, vector::text AS vector, search_tokens${refCol}, search_enc
+      const plainLeft = `(content <> '' OR vector IS NOT NULL OR search_tokens IS NOT NULL${isNote ? " OR ref_text IS NOT NULL" : ""})`;
+      const { rows: sized } = await db.query<{ key: string } & SizedKey>(
+        `SELECT ${keyCol} AS key,
+                octet_length(content) + coalesce(pg_column_size(vector), 0) + coalesce(octet_length(search_tokens), 0)
+                ${isNote ? "+ coalesce(octet_length(ref_text), 0)" : ""} + octet_length(search_enc) AS bytes
            FROM ${table}
-          WHERE vault_id = $1 AND ${keyCol} > $2 AND search_enc IS NOT NULL
-            AND (content <> '' OR vector IS NOT NULL OR search_tokens IS NOT NULL${isNote ? " OR ref_text IS NOT NULL" : ""})
+          WHERE vault_id = $1 AND ${keyCol} > $2 AND search_enc IS NOT NULL AND ${plainLeft}
           ORDER BY ${keyCol} LIMIT $3`,
         [c.vaultId, after ?? "", limit],
       );
+      const { take, end } = fitBatch(sized, limit, budget);
+      const picked = sized.slice(0, take);
+      const { rows } = take
+        ? await db.query<{
+            key: string;
+            content: string;
+            vector: string | null;
+            search_tokens: string | null;
+            ref_text: string | null;
+            search_enc: Buffer;
+          }>(
+            `SELECT ${keyCol} AS key, content, vector::text AS vector, search_tokens${refCol}, search_enc
+               FROM ${table}
+              WHERE vault_id = $1 AND ${keyCol} = ANY($2::text[]) AND search_enc IS NOT NULL AND ${plainLeft}
+              ORDER BY ${keyCol}`,
+            [c.vaultId, picked.map((r) => r.key)],
+          )
+        : { rows: [] };
       for (const r of rows) {
         let sealedRow: SealedSearchRow | null = null;
         try {
@@ -315,16 +396,27 @@ async function batch(
           counts,
         );
       }
-      return { rows: rows.length, last: rows.at(-1)?.key ?? after };
+      return { last: picked.at(-1)?.key ?? after, done: end };
     }
     case "note_texts": {
       const [afterDoc, afterSha] = after ? (JSON.parse(after) as [string, string]) : ["", ""];
-      const { rows } = await db.query<{ doc_id: string; sha256: string; content: string; content_enc: Buffer }>(
-        `SELECT doc_id, sha256, content, content_enc FROM note_texts
+      const { rows: sized } = await db.query<{ doc_id: string; sha256: string } & SizedKey>(
+        `SELECT doc_id, sha256, octet_length(content) + octet_length(content_enc) AS bytes FROM note_texts
           WHERE vault_id = $1 AND (doc_id, sha256) > ($2, $3) AND content <> '' AND content_enc IS NOT NULL
           ORDER BY doc_id, sha256 LIMIT $4`,
         [c.vaultId, afterDoc, afterSha, limit],
       );
+      const { take, end } = fitBatch(sized, limit, budget);
+      const picked = sized.slice(0, take);
+      const { rows } = take
+        ? await db.query<{ doc_id: string; sha256: string; content: string; content_enc: Buffer }>(
+            `SELECT doc_id, sha256, content, content_enc FROM note_texts
+              WHERE vault_id = $1 AND (doc_id, sha256) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+                AND content <> '' AND content_enc IS NOT NULL
+              ORDER BY doc_id, sha256`,
+            [c.vaultId, picked.map((r) => r.doc_id), picked.map((r) => r.sha256)],
+          )
+        : { rows: [] };
       for (const r of rows) {
         const key = `${r.doc_id}:${r.sha256}`;
         const opened = tryOpen(() => openNoteTextBytes(c, r.doc_id, r.sha256, r.content_enc));
@@ -342,26 +434,24 @@ async function batch(
           counts,
         );
       }
-      const last = rows.at(-1);
-      return { rows: rows.length, last: last ? JSON.stringify([last.doc_id, last.sha256]) : after };
+      const last = picked.at(-1);
+      return { last: last ? JSON.stringify([last.doc_id, last.sha256]) : after, done: end };
     }
     case "note_versions":
     case "vault_checkpoint_docs": {
       const versions = table === "note_versions";
-      const { rows } = await db.query<{
-        key: string;
-        doc_id: string;
-        sha256: string;
-        content: string;
-        content_enc: Buffer;
-      }>(
+      // The checkpoint cursor is the joined key (saved mid-pass), so it stays;
+      // rows are read and cleared by their real key columns.
+      const { rows: sized } = await db.query<{ key: string; checkpoint_id: string | null; doc_id: string } & SizedKey>(
         versions
-          ? `SELECT v.id::text AS key, v.doc_id, v.sha256, v.content, t.content_enc
+          ? `SELECT v.id::text AS key, NULL::text AS checkpoint_id, v.doc_id,
+                    octet_length(v.content) + octet_length(t.content_enc) AS bytes
                FROM note_versions v
                JOIN note_texts t ON t.doc_id = v.doc_id AND t.sha256 = v.sha256 AND t.vault_id = v.vault_id
               WHERE v.vault_id = $1 AND v.id > $2::bigint AND v.content IS NOT NULL AND t.content_enc IS NOT NULL
               ORDER BY v.id LIMIT $3`
-          : `SELECT d.checkpoint_id || ':' || d.doc_id AS key, d.doc_id, d.sha256, d.content, t.content_enc
+          : `SELECT d.checkpoint_id || ':' || d.doc_id AS key, d.checkpoint_id, d.doc_id,
+                    octet_length(d.content) + octet_length(t.content_enc) AS bytes
                FROM vault_checkpoint_docs d
                JOIN vault_checkpoints k ON k.id = d.checkpoint_id
                JOIN note_texts t ON t.doc_id = d.doc_id AND t.sha256 = d.sha256 AND t.vault_id = k.vault_id
@@ -370,6 +460,35 @@ async function batch(
               ORDER BY d.checkpoint_id || ':' || d.doc_id LIMIT $3`,
         [c.vaultId, after ?? (versions ? "0" : ""), limit],
       );
+      const { take, end } = fitBatch(sized, limit, budget);
+      const picked = sized.slice(0, take);
+      const { rows } = !take
+        ? { rows: [] }
+        : await db.query<{
+            key: string;
+            checkpoint_id: string | null;
+            doc_id: string;
+            sha256: string;
+            content: string;
+            content_enc: Buffer;
+          }>(
+            versions
+              ? `SELECT v.id::text AS key, NULL::text AS checkpoint_id, v.doc_id, v.sha256, v.content, t.content_enc
+                   FROM note_versions v
+                   JOIN note_texts t ON t.doc_id = v.doc_id AND t.sha256 = v.sha256 AND t.vault_id = v.vault_id
+                  WHERE v.vault_id = $1 AND v.id = ANY($2::bigint[]) AND v.content IS NOT NULL AND t.content_enc IS NOT NULL
+                  ORDER BY v.id`
+              : `SELECT d.checkpoint_id || ':' || d.doc_id AS key, d.checkpoint_id, d.doc_id, d.sha256, d.content, t.content_enc
+                   FROM vault_checkpoint_docs d
+                   JOIN vault_checkpoints k ON k.id = d.checkpoint_id
+                   JOIN note_texts t ON t.doc_id = d.doc_id AND t.sha256 = d.sha256 AND t.vault_id = k.vault_id
+                  WHERE k.vault_id = $1 AND (d.checkpoint_id, d.doc_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+                    AND d.content IS NOT NULL AND t.content_enc IS NOT NULL
+                  ORDER BY d.checkpoint_id || ':' || d.doc_id`,
+            versions
+              ? [c.vaultId, picked.map((r) => r.key)]
+              : [c.vaultId, picked.map((r) => r.checkpoint_id), picked.map((r) => r.doc_id)],
+          );
       for (const r of rows) {
         const opened = tryOpen(() => openNoteTextBytes(c, r.doc_id, r.sha256, r.content_enc));
         // The inline row is read through its (doc, sha) after clearing, so both
@@ -386,16 +505,18 @@ async function batch(
             ? `UPDATE note_versions SET content = NULL
                 WHERE id = $1::bigint AND doc_id = $2 AND sha256 = $3 AND content = $4 AND ${guardSealed}`
             : `UPDATE vault_checkpoint_docs SET content = NULL
-                WHERE checkpoint_id || ':' || doc_id = $1 AND doc_id = $2 AND sha256 = $3 AND content = $4 AND ${guardSealed}`,
-          [r.key, r.doc_id, r.sha256, r.content, r.content_enc],
+                WHERE checkpoint_id = $1 AND doc_id = $2 AND sha256 = $3 AND content = $4 AND ${guardSealed}`,
+          [versions ? r.key : r.checkpoint_id, r.doc_id, r.sha256, r.content, r.content_enc],
           db,
           counts,
         );
       }
-      return { rows: rows.length, last: rows.at(-1)?.key ?? after };
+      return { last: picked.at(-1)?.key ?? after, done: end };
     }
   }
 }
+
+
 
 // ── status ──────────────────────────────────────────────────────────────────
 
@@ -406,7 +527,28 @@ export interface PlaintextStatus {
 }
 
 /** Rows still holding plaintext content, sealed copy or not. */
-export async function plaintextStatus(vaultId: string, db: Queryable = defaultPool): Promise<PlaintextStatus> {
+export async function plaintextStatus(
+  vaultId: string,
+  db: Queryable = defaultPool,
+  timeoutMs?: number,
+): Promise<PlaintextStatus> {
+  // A longer limit than the pool's needs its own connection and transaction.
+  const client = timeoutMs && "connect" in db ? await (db as ClientSource).connect() : null;
+  try {
+    if (client) {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL statement_timeout = ${Math.floor(timeoutMs!)}`);
+    }
+    return await countPlaintext(vaultId, client ?? db);
+  } finally {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+}
+
+async function countPlaintext(vaultId: string, db: Queryable): Promise<PlaintextStatus> {
   const { rows } = await db.query<Record<string, string>>(
     `SELECT
        (SELECT count(*) FROM doc_updates WHERE doc_id IN ${VAULT_DOCS} AND update IS NOT NULL) AS doc_updates,
@@ -437,6 +579,8 @@ interface NullOutState {
   passedAt?: string;
   /** ISO time the gate last counted (plaintext + sealable rows). */
   checkedAt?: string;
+  /** ISO time the plaintext rows were last counted (daily while retention runs). */
+  plainCountedAt?: string;
   mismatches?: number;
 }
 
@@ -458,6 +602,8 @@ export interface NullOutOptions {
   db?: ClientSource;
   cache?: VaultKeyCache;
   batchSize?: number;
+  /** Bytes per batch (`NULL_OUT_BATCH_BYTES`). */
+  batchBytes?: number;
   maxBatches?: number;
   throttleMs?: number;
   /** Ignore the once-an-hour pass limit (tests). */
@@ -495,8 +641,8 @@ async function saveOwn(
  * call: one counting query. A vault keyed from creation reaches `sealed` on its
  * first run, with no retention wait (it never had plaintext).
  */
-export async function recordPlaintextStatus(vaultId: string, db: Queryable = defaultPool): Promise<number> {
-  const status = await plaintextStatus(vaultId, db);
+export async function recordPlaintextStatus(vaultId: string, db: Queryable = defaultPool, timeoutMs?: number): Promise<number> {
+  const status = await plaintextStatus(vaultId, db, timeoutMs);
   if (status.total === 0) {
     await saveOwn(vaultId, { plaintextRemaining: 0, sealedAt: new Date().toISOString() }, db, "sealed");
   } else {
@@ -516,6 +662,7 @@ export async function nullOutVault(vaultId: string, opts: NullOutOptions = {}): 
   const db = opts.db ?? defaultPool;
   const cache = opts.cache ?? vaultKeyCache;
   const batchSize = opts.batchSize ?? NULL_OUT_BATCH;
+  const batchBytes = opts.batchBytes ?? NULL_OUT_BATCH_BYTES;
   const maxBatches = opts.maxBatches ?? Number.POSITIVE_INFINITY;
   const throttleMs = opts.throttleMs ?? NULL_OUT_THROTTLE_MS;
   const now = opts.now ?? Date.now;
@@ -541,15 +688,24 @@ export async function nullOutVault(vaultId: string, opts: NullOutOptions = {}): 
     const recent = (iso: string | undefined) => !!iso && now() - Date.parse(iso) < NULL_OUT_RECHECK_MS;
     if (!opts.force && !midPass && recent(nullOut.checkedAt)) return "remaining";
     nullOut.checkedAt = new Date(now()).toISOString();
+    const completed = Date.parse(state.cursors.completedAt ?? "");
+    const retained = Number.isFinite(completed) && now() - completed >= plaintextRetentionMs();
+    // Still inside the retention period: the plaintext count below (a full
+    // count per table) can only answer "sealed" for a vault keyed from creation,
+    // so while waiting it runs once a day, not every hour.
+    if (!opts.force && !midPass && !retained && nullOut.plainCountedAt && now() - Date.parse(nullOut.plainCountedAt) < NULL_OUT_WAITING_COUNT_MS) {
+      await saveOwn(vaultId, { nullOut }, db);
+      return "waiting";
+    }
+    nullOut.plainCountedAt = new Date(now()).toISOString();
     await saveOwn(vaultId, { nullOut }, db);
     // Nothing plaintext at all (a vault keyed from creation): sealed now.
-    if ((await recordPlaintextStatus(vaultId, db)) === 0) return "sealed";
+    if ((await recordPlaintextStatus(vaultId, db, NULL_OUT_COUNT_TIMEOUT_MS)) === 0) return "sealed";
 
-    const completed = Date.parse(state.cursors.completedAt ?? "");
-    if (!Number.isFinite(completed) || now() - completed < plaintextRetentionMs()) return "waiting";
+    if (!retained) return "waiting";
     if (!opts.force && !midPass && recent(nullOut.passedAt)) return "remaining";
     // The backfill's completion is a cached verdict: count again before trusting it.
-    if ((await encryptionStatus(vaultId, db)).total !== 0) return "waiting";
+    if ((await encryptionStatus(vaultId, db, NULL_OUT_COUNT_TIMEOUT_MS)).total !== 0) return "waiting";
     if (nullOut.passedAt) nullOut.tables = {};
     nullOut.passedAt = undefined;
 
@@ -569,9 +725,9 @@ export async function nullOutVault(vaultId: string, opts: NullOutOptions = {}): 
           return "no_key";
         }
         try {
-          const res = await batch(table, crypto, cur.after, batchSize, db, counts);
+          const res = await batch(table, crypto, cur.after, batchSize, batchBytes, db, counts);
           cur.after = res.last;
-          if (res.rows < batchSize) cur.done = true;
+          if (res.done) cur.done = true;
         } finally {
           crypto.key.fill(0);
         }
@@ -590,7 +746,7 @@ export async function nullOutVault(vaultId: string, opts: NullOutOptions = {}): 
     if (counts.mismatch > 0) {
       console.warn(`[null-out] vault ${vaultId}: ${counts.mismatch} rows kept (sealed copy differs from plaintext)`);
     }
-    return (await recordPlaintextStatus(vaultId, db)) === 0 ? "sealed" : "remaining";
+    return (await recordPlaintextStatus(vaultId, db, NULL_OUT_COUNT_TIMEOUT_MS)) === 0 ? "sealed" : "remaining";
   } finally {
     if (locked) {
       await lockClient.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]).catch(() => {});

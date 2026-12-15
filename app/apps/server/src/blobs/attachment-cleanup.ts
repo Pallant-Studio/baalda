@@ -21,6 +21,7 @@
  * Checkpoints keep the bytes (`vault_checkpoint_blobs` + the blobs delete
  * trigger), so a whole-vault revert still brings these back.
  */
+import { blobsDeleted } from "./gc.js";
 import { pool as defaultPool } from "../db/pool.js";
 import { rebuildBlobRefs } from "./refs.js";
 
@@ -77,9 +78,9 @@ export async function refsAreCurrent(vaultId: string, db: Queryable = defaultPoo
   if (vault.version < BLOB_REFS_VERSION) {
     if (vault.keyed) {
       await db.query(
-        `INSERT INTO index_pending (doc_id, vault_id)
-         SELECT id, vault_id FROM notes WHERE vault_id = $1 AND deleted_at IS NULL
-         ON CONFLICT (doc_id) DO NOTHING`,
+        `INSERT INTO index_pending (doc_id, vault_id, reason)
+         SELECT id, vault_id, 'queued' FROM notes WHERE vault_id = $1 AND deleted_at IS NULL
+         ON CONFLICT (doc_id) DO UPDATE SET reason = 'queued' WHERE index_pending.reason = 'edit'`,
         [vaultId],
       );
     } else {
@@ -149,6 +150,7 @@ export async function processAttachmentCleanup(
       [vaultId],
     );
     if (gone.length > 0) {
+      blobsDeleted();
       total += gone.length;
       console.log(`[attachments] removed ${gone.length} attachment(s) only deleted notes used, vault=${vaultId}`);
       try {
