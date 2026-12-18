@@ -60,6 +60,7 @@ import { createOrgRoutes } from "./routes/orgs.js";
 import { createVaultTransferRoutes, VAULT_TRANSFER_FEATURE } from "./routes/vault-transfer.js";
 import { createAccountDeleteRoutes, DELETE_ACCOUNT_FEATURE } from "./routes/account-delete.js";
 import { refuseVaultDeleteRoutes } from "./vault-lock.js";
+import { createDesktopUpdateRoutes } from "./routes/desktop-updates.js";
 import { AGENT_ACCOUNTS_FEATURE, createAgentRoutes } from "./routes/agents.js";
 import { TOKEN_COPY_FEATURE } from "../mcp/token-secret.js";
 import { createVaultKeyRoutes } from "./routes/vault-keys.js";
@@ -389,6 +390,8 @@ export function createApp(given: AppDeps): Hono {
   const compressor = compress();
   app.use("/api/*", async (c, next) => {
     if (c.req.path.startsWith("/api/blobs/")) return next();
+    // Update archives are already compressed.
+    if (c.req.path.startsWith("/api/desktop-updates/files/")) return next();
     return compressor(c, next);
   });
 
@@ -725,6 +728,8 @@ export function createApp(given: AppDeps): Hono {
   app.route("/api", createVaultKeyRoutes());
   app.route("/api", createKeyRecoveryRoutes());
   app.route("/api", createComputerRoutes());
+  // Private desktop update feed, off unless configured (routes/desktop-updates.ts).
+  app.route("/api", createDesktopUpdateRoutes());
   app.route("/api", createMcpKeyRoutes());
   app.route(
     "/api",

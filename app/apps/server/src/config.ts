@@ -190,6 +190,16 @@ export const config = {
    *  it on the server), leaving it and deleting an account all answer 403
    *  (http/vault-lock.ts). An admin can still remove a member. */
   vaultDeleteDisabled: /^(1|true|yes|on)$/i.test(optional("VAULT_DELETE_DISABLED") ?? ""),
+  /** Private desktop update feed (http/routes/desktop-updates.ts): a Google
+   *  Cloud Storage bucket or a local folder holding `<channel>/latest.json`.
+   *  Neither set ⇒ the feed is off (404). */
+  desktopUpdatesBucket: optional("DESKTOP_UPDATES_BUCKET")?.trim() || null,
+  desktopUpdatesDir: optional("DESKTOP_UPDATES_DIR")?.trim() || null,
+  /** Accounts served the `canary` channel instead of `stable` (comma-separated emails). */
+  desktopUpdatesCanaryEmails: (optional("DESKTOP_UPDATES_CANARY_EMAILS") ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
   /** `SIGNUP_EMAIL_DOMAINS=example.com,example.org` (#447) ⇒ only addresses at
    *  these domains may create an account, by any sign-in. Unset ⇒ anyone.
    *  Existing accounts are never affected (auth/signup-domains.ts). */
