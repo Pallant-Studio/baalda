@@ -59,6 +59,7 @@ import { createShareRoutes, type ShareDeps } from "./routes/shares.js";
 import { createOrgRoutes } from "./routes/orgs.js";
 import { createVaultTransferRoutes, VAULT_TRANSFER_FEATURE } from "./routes/vault-transfer.js";
 import { createAccountDeleteRoutes, DELETE_ACCOUNT_FEATURE } from "./routes/account-delete.js";
+import { refuseVaultDeleteRoutes } from "./vault-lock.js";
 import { AGENT_ACCOUNTS_FEATURE, createAgentRoutes } from "./routes/agents.js";
 import { TOKEN_COPY_FEATURE } from "../mcp/token-secret.js";
 import { createVaultKeyRoutes } from "./routes/vault-keys.js";
@@ -450,7 +451,8 @@ export function createApp(given: AppDeps): Hono {
         // `POST /api/orgs/:orgId/join-code/rotate`: a new code, the old one stops.
         "join-code-rotate",
         VAULT_TRANSFER_FEATURE,
-        DELETE_ACCOUNT_FEATURE,
+        // Not offered while VAULT_DELETE_DISABLED refuses the route.
+        ...(config.vaultDeleteDisabled ? [] : [DELETE_ACCOUNT_FEATURE]),
         // The client-held key protocol older desktops follow: listed only while
         // some keyed vault still has no server copy (crypto/server-keys.ts), so
         // their keys keep reaching the server; after that they simply sync.
@@ -541,6 +543,10 @@ export function createApp(given: AppDeps): Hono {
   // DISABLE_PASSWORD_AUTH: every route that takes, sets or resets a password is
   // refused before it reaches Better Auth or our own handlers further down.
   refusePasswordRoutes(app);
+
+  // VAULT_DELETE_DISABLED: deleting, unsyncing or leaving a vault and deleting
+  // an account are refused before any handler (or Better Auth) sees them.
+  refuseVaultDeleteRoutes(app);
 
   // Better Auth owns everything under /api/auth (web-standard Request handler).
   // Email sign-in passes the per-account failure throttle first (#237).

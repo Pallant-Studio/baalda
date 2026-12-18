@@ -185,6 +185,11 @@ export const config = {
    *  sign-up, reset, change and `POST /api/me/password` answer 403 (http/app.ts).
    *  People sign in with Google or Microsoft only. */
   disablePasswordAuth: /^(1|true|yes|on)$/i.test(optional("DISABLE_PASSWORD_AUTH") ?? ""),
+  /** `VAULT_DELETE_DISABLED=true` ⇒ no vault can be destroyed or walked away
+   *  from through the API: deleting a vault, making it local only (which deletes
+   *  it on the server), leaving it and deleting an account all answer 403
+   *  (http/vault-lock.ts). An admin can still remove a member. */
+  vaultDeleteDisabled: /^(1|true|yes|on)$/i.test(optional("VAULT_DELETE_DISABLED") ?? ""),
   /** `SIGNUP_EMAIL_DOMAINS=example.com,example.org` (#447) ⇒ only addresses at
    *  these domains may create an account, by any sign-in. Unset ⇒ anyone.
    *  Existing accounts are never affected (auth/signup-domains.ts). */
