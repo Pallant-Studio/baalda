@@ -64,7 +64,7 @@ import { AGENT_ACCOUNTS_FEATURE, createAgentRoutes } from "./routes/agents.js";
 import { TOKEN_COPY_FEATURE } from "../mcp/token-secret.js";
 import { createVaultKeyRoutes } from "./routes/vault-keys.js";
 import { createKeyRecoveryRoutes } from "./routes/key-recovery.js";
-import { createComputerRoutes, isUnconfirmedSignIn, SIGN_IN_NOT_CONFIRMED } from "./routes/computers.js";
+import { closeUserConnections, createComputerRoutes, isUnconfirmedSignIn, SIGN_IN_NOT_CONFIRMED } from "./routes/computers.js";
 import { createMessageRoutes, MESSAGES_FEATURE } from "./routes/messages.js";
 import { createMcpKeyRoutes } from "./routes/mcp-keys.js";
 import { vaultKeyHeader } from "../crypto/transport.js";
@@ -575,7 +575,14 @@ export function createApp(given: AppDeps): Hono {
       const r = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
       const sid = (r?.session as { id?: string } | undefined)?.id;
       if (sid && (await isUnconfirmedSignIn(sid))) return c.json(SIGN_IN_NOT_CONFIRMED, 403);
-      return auth.handler(c.req.raw);
+      const res = await auth.handler(c.req.raw);
+      // Make every app this person has open reconnect now: the one whose
+      // session just ended finds no session and signs out, instead of showing
+      // "Synced" on a dead connection until its next restart. The others
+      // reconnect at once with their own, still valid, sessions.
+      const uid = (r?.session as { userId?: string } | undefined)?.userId;
+      if (res.ok && uid) closeUserConnections(uid);
+      return res;
     });
   }
   app.post("/api/auth/change-password", async (c) => {
