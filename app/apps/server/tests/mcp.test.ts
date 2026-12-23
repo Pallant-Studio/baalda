@@ -204,6 +204,8 @@ describe("MCP server", () => {
 
     const init = await (await rpc(token, "initialize", {})).json();
     expect((init as any).result.serverInfo.name).toBe("context");
+    // Pallant patch: chats that only have the connector are told to read the vault's rules first.
+    expect((init as any).result.instructions).toMatch(/CLAUDE\.md/);
 
     const list = await (await rpc(token, "tools/list")).json();
     const names = (list as any).result.tools.map((t: any) => t.name);
